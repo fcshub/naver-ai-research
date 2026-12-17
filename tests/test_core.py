@@ -195,6 +195,11 @@ def test_parse_plan_valid_and_invalid():
     )
     assert plan["queries"][0] == "x" and plan["checklist"] == ["주말 사용"] and plan["source"] == "ai"
     assert prompts.parse_plan("not json", "x") is None
+    direct = prompts.parse_plan('{"searchable": false, "reply": "Gemini를 씁니다.", "queries": []}', "무슨 모델?")
+    assert direct == {"searchable": False, "reply": "Gemini를 씁니다."}
+    # searchable=false without a reply is treated as a normal (invalid) plan, never a silent stop
+    assert prompts.parse_plan('{"searchable": false, "queries": [], "checklist": []}', "x") is None
+    assert "gemini-x" in prompts.build_plan_prompt("t", date(2026, 12, 18), model_name="gemini-x")
     assert prompts.parse_plan('{"queries": [], "checklist": []}', "x") is None
 
 

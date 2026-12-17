@@ -341,10 +341,15 @@ def run_research(
             status.update(label="AI가 검색어와 확인 항목을 만들고 있습니다...")
             try:
                 planned = gemini.generate(
-                    gemini_key, candidates, prompts.build_plan_prompt(topic, today, mode, request),
+                    gemini_key, candidates, prompts.build_plan_prompt(topic, today, mode, request, candidates[0]),
                     json_mode=True, max_output_tokens=4096,
                 )
                 parsed = prompts.parse_plan(planned.text, topic)
+                if parsed and not parsed["searchable"]:
+                    # Not something to research (e.g. a question about the app): answer, don't search.
+                    status.update(label="검색할 주제가 아니라서 바로 답했습니다", state="complete", expanded=False)
+                    st.session_state["direct_reply"] = {"question": topic, "reply": parsed["reply"]}
+                    return
                 if parsed:
                     plan = parsed
                 else:
@@ -651,8 +656,10 @@ with st.expander("상세 설정", icon=":material/tune:"):
             "검색어 (한 줄에 하나)", value="\n".join(rule_queries), height=120, key=f"custom_queries_{topic_key}"
         )
         custom_queries = [q.strip() for q in text.splitlines() if q.strip()]
+    elif use_ai_plan:
+        st.caption("검색할 때 AI가 주제에 맞는 검색어를 만듭니다.")
     elif topic.strip():
-        st.caption("검색할 때 AI가 검색어를 만듭니다. 실패하면 아래 기본 검색어를 씁니다." if use_ai_plan else "아래 검색어로 검색합니다.")
+        st.caption("아래 검색어로 검색합니다.")
         st.code("\n".join(rule_queries), language=None)
 
     col1, col2 = st.columns(2)
@@ -694,7 +701,17 @@ with st.expander("상세 설정", icon=":material/tune:"):
     if model != gemini.AUTO_FREE_MODEL:
         st.caption("직접 고른 모델은 무료 한도가 작거나 유료일 수 있습니다. Google AI Studio의 Rate limits를 확인하세요.")
 
+# Show which Gemini model will actually be tried first.
+try:
+    first_model = gemini.build_candidates(model, catalog, gemini.free_model_priority(get_setting("GEMINI_FREE_MODELS")))[0]
+except gemini.GeminiError:
+    first_model = ""
+if first_model:
+    st.sidebar.caption(f":material/smart_toy: AI 모델: Google Gemini · `{first_model}`"
+                       + (" (자동 선택)" if model == gemini.AUTO_FREE_MODEL else ""))
+
 if start:
+    st.session_state.pop("direct_reply", None)
     if not topic.strip():
         st.error("먼저 조사 주제를 입력하세요.")
     elif not sources:
@@ -712,5 +729,11 @@ if start:
             keys=(naver_id, naver_secret, gemini_key),
         )
 
-if st.session_state.get("run"):
+if st.session_state.get("direct_reply"):
+    direct = st.session_state["direct_reply"]
+    with st.chat_message("user"):
+        st.markdown(report.for_display(direct["question"]))
+    with st.chat_message("assistant"):
+        st.markdown(report.for_display(direct["reply"]))
+elif st.session_state.get("run"):
     render_run(st.session_state["run"], model, gemini_key)

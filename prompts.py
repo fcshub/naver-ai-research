@@ -162,14 +162,33 @@ def fallback_plan(topic: str, mode: str = AUTO) -> dict[str, Any]:
     }
 
 
-def build_plan_prompt(topic: str, today: date, mode: str = AUTO, request: str = "") -> str:
+APP_DESCRIPTION = (
+    "이 앱은 '네이버 리서치'다. 사용자가 입력한 주제로 네이버 블로그(선택 시 카페·지식iN·뉴스·웹문서)와 "
+    "지도 정보를 검색하고, 블로그 본문을 읽은 뒤 Google Gemini AI가 출처 번호를 달아 정리한다. "
+    "목적 모드(자동, 맛집·핫플, IT·기술, 여행·데이트)와 추가 요청, 상세 설정(검색할 곳, 기간, 분석 글 수, AI 모델)이 있고, "
+    "결과 아래에서 추가 질문을 할 수 있다. 결과는 보고서·CSV·JSON으로 내려받을 수 있다."
+)
+
+
+def build_plan_prompt(
+    topic: str, today: date, mode: str = AUTO, request: str = "", model_name: str = "",
+) -> str:
     purpose = "" if mode == AUTO else f"\n검색 목적: {MODES[mode]['label']} ({MODES[mode]['hint']})"
     extra = f"\n사용자 추가 요청: {request.strip()}" if request.strip() else ""
+    model_line = f"\n지금 이 앱이 쓰는 AI 모델: Google Gemini ({model_name})" if model_name else ""
     return f"""너는 네이버 검색으로 자료를 모으기 전에 검색 계획을 세운다.
-조사 주제: {topic}{purpose}{extra}
+{APP_DESCRIPTION}{model_line}
+
+사용자 입력: {topic}{purpose}{extra}
 오늘 날짜: {today.isoformat()}
 
+먼저 판단하라: 사용자 입력이 네이버에서 찾아볼 조사 주제인가?
+- 앱·AI 자체에 대한 질문(예: 무슨 모델 써?, 이거 어떻게 써?), 인사·잡담, 검색할 대상이 없는 말이면 조사 주제가 아니다.
+- 애매하면 조사 주제로 본다. 장소·제품·서비스·여행·가격·후기·정보에 대한 질문은 조사 주제다.
+
 아래 키를 가진 JSON 객체 하나만 출력하라.
+- "searchable": 조사 주제면 true, 아니면 false
+- "reply": searchable이 false일 때 사용자에게 바로 줄 한국어 답변 (위 앱 설명과 모델 정보만 근거로, 2~4문장, 마지막에 조사 주제 입력 예시 하나). true면 빈 문자열.
 - "category": 주제 분류 (예: 쿠폰·할인, 가격·비용, 맛집·장소, 제품·사용기, IT·기술, 여행, 서비스, 일반)
 - "queries": 네이버 검색어 3~5개 배열. 첫 번째는 조사 주제 원문 그대로. 나머지는 실제 경험담을 찾기 좋게
   동의어, 지점명·제품명의 다른 표기, '후기'·'조건'·'가격' 같은 표현을 섞는다. 각 2~7단어. 서로 겹치지 않게.
@@ -185,6 +204,9 @@ def parse_plan(text: str, topic: str) -> dict[str, Any] | None:
         return None
     if not isinstance(data, dict):
         return None
+    reply = data.get("reply")
+    if data.get("searchable") is False and isinstance(reply, str) and reply.strip():
+        return {"searchable": False, "reply": reply.strip()}
     raw_queries = data.get("queries")
     raw_checklist = data.get("checklist")
     if not isinstance(raw_queries, list) or not isinstance(raw_checklist, list):
@@ -195,6 +217,7 @@ def parse_plan(text: str, topic: str) -> dict[str, Any] | None:
         return None
     scope = data.get("scope_note")
     return {
+        "searchable": True,
         "category": str(data.get("category") or "일반").strip()[:20],
         "queries": queries,
         "checklist": checklist,
