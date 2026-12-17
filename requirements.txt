@@ -1,5 +1,5 @@
-streamlit
-requests
-google-generativeai
-beautifulsoup4
-lxml
+streamlit>=1.50.0
+requests>=2.32.0
+python-dotenv>=1.0.1
+beautifulsoup4>=4.12
+segno>=1.6.0

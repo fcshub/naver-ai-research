@@ -1,790 +1,653 @@
+"""네이버 AI 조사기 — Streamlit UI.
+
+Pipeline: AI plan → Naver search (+ map) → date-balanced sampling → blog body
+reading → per-chunk fact extraction → streamed final analysis with linked sources.
+Logic lives in naver.py / crawler.py / gemini.py / prompts.py / report.py / history.py.
 """
-네이버 블로그 & 지도 통합 AI 분석기 v9
+from __future__ import annotations
 
-추가 설치:
-    pip install streamlit requests google-generativeai beautifulsoup4 lxml
-
-동작 개요
-  1) 확장 검색어로 블로그 후보 수집 + 지도(Local) 기본 정보 병행 수집
-  2) 기간별 층화 샘플링 (블로그)
-  3) 선정된 글 전부 본문 크롤링
-  4) CHUNK_SIZE씩 묶어 사실 추출 (블로그 텍스트)
-  5) 블로그 추출 내용 + 지도 팩트 정보를 합쳐 최종 분석
-"""
-
-import math
-import re
+import hashlib
+import hmac
+import io
+import ipaddress
+import os
+import socket
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from typing import Any
 
-import google.generativeai as genai
 import requests
 import streamlit as st
-from bs4 import BeautifulSoup
-from google.api_core import exceptions as gexc
 
-NAVER_CLIENT_ID = st.secrets["NAVER_CLIENT_ID"]
-NAVER_CLIENT_SECRET = st.secrets["NAVER_CLIENT_SECRET"]
-GEMINI_API_KEY = st.secrets["GEMINI_API_KEY"]
+import crawler
+import gemini
+import history
+import naver
+import prompts
+import report
+from config import get_setting
 
-genai.configure(api_key=GEMINI_API_KEY)
+MAX_SNIPPETS_FOR_AI = 150  # single-stage (no body reading)
+CHUNK_SIZE = 15            # stage-1 extraction batch (from v9)
+EXTRACT_WORKERS = 3        # parallel stage-1 calls; keeps free-tier RPM safe
+PAGE_SIZE = 30
+RECENCY_OPTIONS = {"전체 기간": 0, "최근 1개월": 1, "최근 3개월": 3, "최근 6개월": 6, "최근 1년": 12, "최근 2년": 24}
+SORT_OPTIONS = {"정확도+최신 혼합 (권장)": ["sim", "date"], "정확도순": ["sim"], "최신순": ["date"]}
+SOURCE_ORDER = [naver.SOURCES[k]["label"] for k in naver.SOURCES]
+BUCKET_LABELS = {"recent": "최근 3개월", "mid": "3개월~1년", "old": "1년 이상", "undated": "날짜 없음"}
 
-# ---------------------------------------------------------------------------
-# 설정
-# ---------------------------------------------------------------------------
-MODEL_PREFERENCES = [
-    "gemini-3.5-flash",
-    "gemini-3.5-flash-lite",
-    "gemini-3.7-flash",
-    "gemini-2.5-flash",
-]
-
-MAX_OUTPUT_TOKENS = 16384
-STAGE1_MAX_TOKENS = 8192
-MAX_RETRIES = 2
-RETRY_WAIT = 65
-
-SORT_PLAN = [("sim", 70), ("date", 30)]
-MAX_TOTAL_ITEMS = 100
-NAVER_DELAY = 0.15
-
-STRATA_RATIO = {"recent": 0.4, "mid": 0.4, "old": 0.2}
-RECENT_DAYS = 90
-MID_DAYS = 365
-
-MAX_BODY_CHARS = 4000
-CRAWL_WORKERS = 4
-CRAWL_TIMEOUT = 8
-
-CHUNK_SIZE = 15
-
-UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+st.set_page_config(page_title="네이버 AI 조사기", page_icon="🔎", layout="centered", initial_sidebar_state="collapsed")
+st.markdown(
+    """<style>
+    .block-container {max-width: 900px; padding-top: 1.2rem; padding-bottom: 6rem;}
+    .stMarkdown table {display: block; overflow-x: auto;}
+    input, textarea {font-size: 16px !important;}  /* iPhone: no auto-zoom on focus */
+    @media (max-width: 640px) {
+      .block-container {padding-left: 0.8rem; padding-right: 0.8rem;}
+      div[data-testid="stButton"] button, div[data-testid="stDownloadButton"] button,
+      div[data-testid="stFormSubmitButton"] button {min-height: 2.9rem;}
+      div[data-testid="stMetricValue"] {font-size: 1.4rem;}
+      h1 {font-size: 1.6rem !important;}
+    }
+    </style>""",
+    unsafe_allow_html=True,
 )
 
-AD_KEYWORDS = [
-    "소정의", "원고료", "제공받아", "제공 받아", "협찬", "체험단",
-    "무상으로", "지원받아", "지원 받아", "유료광고", "대가성",
-    "서포터즈", "앰배서더", "쿠팡 파트너스",
-]
 
-MODES = [
-    "🍽️ 맛집/핫플 탐색",
-    "💻 IT/기술 동향 분석",
-    "✈️ 여행/데이트 코스",
-    "✏️ 내 맘대로 직접 지시",
-]
+# ---------------------------------------------------------------- access
+def require_password() -> None:
+    """If APP_PASSWORD is set (.env or Secrets), ask for it before anything else."""
+    password = get_setting("APP_PASSWORD")
+    if not password or st.session_state.get("authed"):
+        return
+    st.title("🔎 네이버 AI 조사기")
+    with st.form("login"):
+        entered = st.text_input("비밀번호", type="password")
+        submitted = st.form_submit_button("들어가기", type="primary", width="stretch")
+    if submitted:
+        fails = st.session_state.get("login_fails", 0)
+        if fails >= 3:
+            time.sleep(min(fails, 10))  # slow down guessing
+        if hmac.compare_digest(entered.encode("utf-8"), password.encode("utf-8")):
+            st.session_state["authed"] = True
+            st.session_state.pop("login_fails", None)
+            st.rerun()
+        st.session_state["login_fails"] = fails + 1
+        st.error("비밀번호가 맞지 않습니다.")
+    st.stop()
 
-QUERY_SUFFIXES = {
-    MODES[0]: ["", "후기", "웨이팅", "가격", "메뉴", "주차"],
-    MODES[1]: ["", "후기", "단점", "문제", "비교", "설정"],
-    MODES[2]: ["", "후기", "코스", "주차", "숙소", "입장료"],
-    MODES[3]: ["", "후기", "정리"],
-}
+
+# ---------------------------------------------------------------- cached API calls
+class _PartialResult(Exception):
+    """Raised inside the cached function so results with failed searches are not cached."""
+
+    def __init__(self, payload: Any):
+        super().__init__("partial")
+        self.payload = payload
 
 
-# ---------------------------------------------------------------------------
-# 모델
-# ---------------------------------------------------------------------------
+@st.cache_data(ttl=600, show_spinner=False)
+def _cached_collect(queries, sources, client_id, client_secret, display, sorts, api_base):
+    payload = naver.collect_results(list(queries), list(sources), client_id, client_secret, display, list(sorts), api_base)
+    if payload[2]:
+        raise _PartialResult(payload)
+    return payload
+
+
+def collect(queries, sources, client_id, client_secret, display, sorts):
+    api_base = get_setting("NAVER_API_BASE", naver.DEFAULT_API_BASE)
+    try:
+        return _cached_collect(tuple(queries), tuple(sources), client_id, client_secret, display, tuple(sorts), api_base)
+    except _PartialResult as partial:
+        return partial.payload
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def cached_local(query: str, client_id: str, client_secret: str) -> list[dict[str, str]]:
+    return naver.search_local(query, client_id, client_secret, get_setting("NAVER_API_BASE", naver.DEFAULT_API_BASE))
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
-def list_text_models() -> list[str]:
-    names = [
-        m.name.removeprefix("models/")
-        for m in genai.list_models()
-        if "generateContent" in m.supported_generation_methods
-    ]
-    def rank(n: str) -> tuple:
-        low = n.lower()
-        tier = 0 if "flash" in low else (1 if "pro" in low else 2)
-        m = re.search(r"(\d+(?:\.\d+)?)", n)
-        return (tier, -(float(m.group(1)) if m else 0.0), n)
-
-    return sorted(names, key=rank)
+def cached_models(api_key: str) -> list[dict[str, Any]]:
+    return gemini.list_models(api_key)
 
 
-def default_model_index(available: list[str]) -> int:
-    for name in MODEL_PREFERENCES:
-        if name in available:
-            return available.index(name)
-    for i, n in enumerate(available):
-        if "flash" in n.lower():
-            return i
-    return 0
-
-
-def make_model(name: str, max_tokens: int = MAX_OUTPUT_TOKENS):
-    return genai.GenerativeModel(
-        name, generation_config={"max_output_tokens": max_tokens}
-    )
-
-
-# ---------------------------------------------------------------------------
-# 네이버 검색 (블로그 & 장소 통합)
-# ---------------------------------------------------------------------------
-def _strip_tags(s: str) -> str:
-    return re.sub(r"<[^>]+>", "", s or "").strip()
-
-
-def _search_blog(query: str, sort: str, display: int) -> list[dict]:
-    res = requests.get(
-        "https://naverapihub.apigw.ntruss.com/search/v1/blog",
-        headers={
-            "X-NCP-APIGW-API-KEY-ID": NAVER_CLIENT_ID,
-            "X-NCP-APIGW-API-KEY": NAVER_CLIENT_SECRET,
-        },
-        params={"query": query, "display": display, "sort": sort},
-        timeout=10,
-    )
-    res.raise_for_status()
-    return res.json().get("items", [])
-
-
-# [신규 추가] 네이버 지역/지도 검색 API
-def _search_local(query: str, display: int = 5) -> list[dict]:
+# ---------------------------------------------------------------- phone access helpers
+def lan_url() -> str | None:
+    """This PC's network address, for opening the app on a phone on the same Wi-Fi."""
     try:
-        res = requests.get(
-            "https://naverapihub.apigw.ntruss.com/search/v1/local",
-            headers={
-                "X-NCP-APIGW-API-KEY-ID": NAVER_CLIENT_ID,
-                "X-NCP-APIGW-API-KEY": NAVER_CLIENT_SECRET,
-            },
-            params={"query": query, "display": display},
-            timeout=10,
-        )
-        if res.status_code == 200:
-            return res.json().get("items", [])
-    except Exception:
-        pass
-    return []
-
-
-def expand_queries(base: str, mode: str) -> list[str]:
-    base = base.strip()
-    seen, out = set(), []
-    for suffix in QUERY_SUFFIXES.get(mode, ["", "후기"]):
-        q = f"{base} {suffix}".strip()
-        if q not in seen:
-            seen.add(q)
-            out.append(q)
-    return out
-
-
-# ---------------------------------------------------------------------------
-# 기간별 층화 샘플링
-# ---------------------------------------------------------------------------
-def age_days(item: dict, today: datetime) -> int:
-    d = item.get("date", "")
-    if len(d) != 8:
-        return 99999
-    try:
-        return (today - datetime.strptime(d, "%Y%m%d")).days
-    except ValueError:
-        return 99999
-
-
-def stratify(items: list[dict], total: int) -> tuple[list[dict], dict]:
-    today = datetime.now()
-    buckets: dict[str, list[dict]] = {"recent": [], "mid": [], "old": []}
-
-    for b in items:
-        a = age_days(b, today)
-        if a <= RECENT_DAYS:
-            buckets["recent"].append(b)
-        elif a <= MID_DAYS:
-            buckets["mid"].append(b)
-        else:
-            buckets["old"].append(b)
-
-    quota = {k: int(total * r) for k, r in STRATA_RATIO.items()}
-    picked: list[dict] = []
-    chosen: set[str] = set()
-
-    for k in ("recent", "mid", "old"):
-        buckets[k].sort(key=lambda b: b["date"], reverse=True)
-        for b in buckets[k][:quota[k]]:
-            picked.append(b)
-            chosen.add(b["link"])
-
-    if len(picked) < total:
-        rest = [b for b in items if b["link"] not in chosen]
-        rest.sort(key=lambda b: b["date"], reverse=True)
-        for b in rest[:total - len(picked)]:
-            picked.append(b)
-            chosen.add(b["link"])
-
-    picked.sort(key=lambda b: b["date"], reverse=True)
-
-    dist = {
-        "recent": sum(1 for b in picked if age_days(b, today) <= RECENT_DAYS),
-        "mid": sum(1 for b in picked if RECENT_DAYS < age_days(b, today) <= MID_DAYS),
-        "old": sum(1 for b in picked if age_days(b, today) > MID_DAYS),
-    }
-    return picked, dist
-
-
-# ---------------------------------------------------------------------------
-# 크롤링
-# ---------------------------------------------------------------------------
-def to_mobile_url(link: str) -> str | None:
-    m = re.search(r"blog\.naver\.com/([^/?#]+)/(\d+)", link)
-    if m:
-        return f"https://m.blog.naver.com/{m.group(1)}/{m.group(2)}"
-    m = re.search(r"blogId=([^&]+).*?logNo=(\d+)", link)
-    if m:
-        return f"https://m.blog.naver.com/{m.group(1)}/{m.group(2)}"
-    return None
-
-
-def clean_text(s: str) -> str:
-    s = re.sub(r"[ \t\u00a0\u200b]+", " ", s)
-    s = re.sub(r"\n{3,}", "\n\n", s)
-    return s.strip()
-
-
-def fetch_body(link: str) -> str | None:
-    url = to_mobile_url(link)
-    if not url:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))  # UDP connect sends nothing; it just picks the default-route interface
+            ip = s.getsockname()[0]
+    except OSError:
         return None
-    try:
-        res = requests.get(
-            url,
-            headers={"User-Agent": UA, "Accept-Language": "ko-KR,ko;q=0.9"},
-            timeout=CRAWL_TIMEOUT,
-        )
-        if res.status_code != 200:
-            return None
-
-        soup = BeautifulSoup(res.text, "lxml")
-        node = (
-            soup.select_one("div.se-main-container")
-            or soup.select_one("div#postViewArea")
-            or soup.select_one("div.post_ct")
-            or soup.select_one("div#viewTypeSelector")
-        )
-        if node is None:
-            return None
-        for tag in node.select("script, style"):
-            tag.decompose()
-
-        text = clean_text(node.get_text("\n"))
-        return text if len(text) > 50 else None
-    except Exception:
+    address = ipaddress.ip_address(ip)
+    if address.is_loopback or not address.is_private:
         return None
+    return f"http://{ip}:{st.get_option('server.port')}"
 
 
-def detect_ad(text: str) -> bool:
-    zone = text[:400] + "\n" + text[-1000:]
-    return any(k in zone for k in AD_KEYWORDS)
+def qr_png(url: str) -> bytes | None:
+    try:
+        import segno
+    except ImportError:
+        return None
+    buffer = io.BytesIO()
+    segno.make(url, error="m").save(buffer, kind="png", scale=6, border=2)
+    return buffer.getvalue()
 
 
-# ---------------------------------------------------------------------------
-# 수집 파이프라인
-# ---------------------------------------------------------------------------
-@st.cache_data(ttl=1800, show_spinner=False)
-def collect(base_query: str, mode: str) -> tuple[list[dict], str, list[str], dict]:
-    queries = expand_queries(base_query, mode)
-    seen: set[str] = set()
-    pool: list[dict] = []
-
-    # 1. 블로그 데이터 수집
-    for q in queries:
-        for sort, display in SORT_PLAN:
-            try:
-                raw = _search_blog(q, sort, display)
-            except requests.RequestException:
-                continue
-            for it in raw:
-                link = it.get("link", "")
-                if not link or link in seen:
-                    continue
-                seen.add(link)
-                pool.append({
-                    "title": _strip_tags(it.get("title", "")),
-                    "desc": _strip_tags(it.get("description", "")),
-                    "date": it.get("postdate", ""),
-                    "link": link,
-                    "body": None,
-                    "is_ad": False,
-                })
-            time.sleep(NAVER_DELAY)
-
-    # 2. 지역/지도 데이터 수집 (팩트 보강용)
-    local_text = ""
-    local_count = 0
-    local_raw = _search_local(base_query, display=5)
-    
-    if local_raw:
-        lines = []
-        for it in local_raw:
-            title = _strip_tags(it.get("title", ""))
-            cate = _strip_tags(it.get("category", ""))
-            addr = _strip_tags(it.get("roadAddress", "") or it.get("address", ""))
-            lines.append(f"- 상호/장소: {title} | 분류: {cate} | 주소: {addr}")
-        local_text = "\n".join(lines)
-        local_count = len(local_raw)
-
-    # 3. 블로그 크롤링 및 층화 추출
-    pool_size = len(pool)
-    items, dist = stratify(pool, MAX_TOTAL_ITEMS)
-
-    with ThreadPoolExecutor(max_workers=CRAWL_WORKERS) as ex:
-        futures = {ex.submit(fetch_body, it["link"]): it for it in items}
-        for fut in as_completed(futures):
-            it = futures[fut]
-            body = fut.result()
-            if body:
-                it["is_ad"] = detect_ad(body)
-                it["body"] = body[:MAX_BODY_CHARS]
-
-    stats = {
-        "pool": pool_size,
-        "total": len(items),
-        "crawled": sum(1 for i in items if i["body"]),
-        "ads": sum(1 for i in items if i["is_ad"]),
-        "dist": dist,
-        "span": (
-            f"{items[-1]['date'][:6]}~{items[0]['date'][:6]}"
-            if items and len(items[0]["date"]) == 8 else "-"
-        ),
-        "local_count": local_count
-    }
-    
-    return items, local_text, queries, stats
+# ---------------------------------------------------------------- sidebar
+def load_run(run_id: str) -> None:
+    run = history.load(run_id)
+    if run:
+        st.session_state["run"] = run
+        st.session_state["topic_input"] = run["topic"]
+        st.session_state["request_input"] = run.get("request", "")
+        st.session_state["mode"] = run.get("mode", prompts.AUTO)
+        st.session_state["page_limit"] = PAGE_SIZE
 
 
-def format_chunk(items: list[dict], offset: int) -> str:
-    blocks = []
-    for i, b in enumerate(items, offset + 1):
-        d = b["date"]
-        date_str = f"{d[:4]}-{d[4:6]}-{d[6:]}" if len(d) == 8 else "날짜미상"
-        if b["body"]:
-            tag = " [협찬의심]" if b["is_ad"] else ""
-            blocks.append(f"[{i}] ({date_str}){tag} {b['title']}\n<본문>\n{b['body']}\n</본문>")
+def delete_run(run_id: str) -> None:
+    history.delete(run_id)
+    current = st.session_state.get("run")
+    if current and current.get("id") == run_id:
+        st.session_state.pop("run", None)
+
+
+def sidebar() -> tuple[str, str, str]:
+    with st.sidebar:
+        st.subheader("API 연결")
+        naver_id = get_setting("NAVER_API_KEY_ID")
+        naver_secret = get_setting("NAVER_API_KEY")
+        gemini_key = get_setting("GEMINI_API_KEY")
+        if naver_id and naver_secret:
+            st.success("NAVER 키 연결됨", icon="✅")
         else:
-            blocks.append(f"[{i}] ({date_str}) {b['title']}\n<요약문만>\n{b['desc']}\n</요약문만>")
-    return "\n\n---\n\n".join(blocks)
-
-
-# ---------------------------------------------------------------------------
-# 프롬프트
-# ---------------------------------------------------------------------------
-STAGE1_INSTRUCTION = """당신은 자료 정리 담당입니다. 아직 최종 분석이나 추천을 하지 마세요.
-아래 블로그 글들에서 **사실 정보만** 추출해 구조화하세요.
-
-[추출 규칙]
-- 언급된 장소·제품·항목마다 다음을 정리하세요.
-  · 이름
-  · 구체적 수치 (가격, 대기시간, 운영시간, 입장료 등) — 본문에 나온 숫자를 그대로
-  · 위치·접근 정보 (주소, 역, 주차)
-  · 긍정 평가 요지
-  · 부정 평가·불만 사항
-  · 출처 번호와 작성 날짜 — 반드시 함께 적을 것
-- [협찬의심] 표시가 있는 글에서 나온 평가에는 "(협찬)"이라고 표기하세요.
-- 본문에 없는 내용은 절대 만들지 마세요. 해당 항목이 없으면 생략하세요.
-- 요약·의견·추천을 쓰지 말고 사실만 나열하세요. 판단은 다음 단계에서 합니다.
-- 간결한 불릿 형식으로 쓰세요.
-"""
-
-STAGE2_RULES = """
-[데이터 성격]
-- 아래는 1차 추출된 블로그 리뷰 사실 목록과, 네이버 지도 검색 팩트 정보입니다.
-- 대괄호 숫자는 블로그 원본 글 번호입니다. 수치를 인용할 때 함께 표기하세요.
-- "(협찬)" 표시된 평가는 신뢰도를 낮춰 취급하되, 사실 정보는 그대로 써도 됩니다.
-
-[시기 해석]
-- 블로그 자료는 최근 글과 오래된 글이 의도적으로 섞여 있습니다. 각 항목의 날짜를 반드시 확인하세요.
-- 오래된 정보와 최근 정보가 충돌하면 최근 쪽에 무게를 두되, 둘 다 제시하고 날짜를 밝히세요.
-
-[공통 원칙]
-- 참고할 블로그 자료가 아예 없더라도, "지도 기본 팩트 정보"가 존재한다면 이를 적극 활용하여 해당 장소/주제를 충실히 설명하세요.
-- 자료에 없는 내용은 추측하지 말고 "정보 없음"이라고 쓰세요.
-- 마지막에 "⚠️ 데이터 한계"를 두고 확인하지 못한 부분을 정리하세요.
-"""
-
-SYSTEM_PROMPTS = {
-    MODES[0]: """
-[최종 분석 — 맛집/핫플]
-1. 추천 장소 5~7곳을 선정하고 각각 정리하세요. (지도 정보의 주소 및 분류를 반드시 포함)
-   · 언급 건수와 언급 시기 범위
-   · 대표 메뉴와 실제 가격 (가격이 시기별로 다르면 변동을 표시)
-   · 웨이팅 실태 · 주차 · 불만족 포인트
-2. 협찬 글에만 근거한 추천이면 그 사실을 명시하세요.
-3. 마지막에 목적별 추천(가성비 / 분위기 / 웨이팅 없는 곳)을 짧게 덧붙이세요.
-""",
-    MODES[1]: """
-[최종 분석 — IT/기술]
-1. 최신 동향과 장단점을 종합하세요.
-2. 실무자 관점의 문제점(이슈, 한계, 호환성)을 구체적 사례·수치와 함께 정리하세요.
-3. 버전·시점에 따라 평가가 갈린 지점을 날짜 근거로 짚으세요.
-4. 어떤 조건에서 적합하고 어떤 조건에서 부적합한지 정리하세요.
-""",
-    MODES[2]: """
-[최종 분석 — 여행/데이트]
-1. 코스를 반나절/하루 단위로 묶어 2~3안 제안하고 이동 동선을 설명하세요.
-2. 입장료, 운영시간, 휴무일, 주차 요금을 출처 번호 및 지도 정보와 함께 명시하세요.
-3. 계절·시기별 주의사항과 혼잡도를 반영하고, 어느 시기 자료인지 밝히세요.
-4. 예상 총 비용을 대략 계산해 제시하세요.
-""",
-}
-
-
-def build_stage1_prompt(query: str, chunk_text: str, idx: int, total: int) -> str:
-    return f"""'{query}' 관련 네이버 블로그 자료입니다. ({idx}/{total} 묶음)
-
-{STAGE1_INSTRUCTION}
-
-[원문]
-{chunk_text}
-"""
-
-
-def build_stage2_prompt(query: str, mode: str, extracts: list[str],
-                        custom: str, queries: list[str], stats: dict, local_text: str) -> str:
-    
-    guide = SYSTEM_PROMPTS.get(mode, "")
-    if custom.strip():
-        guide += f"\n\n[사용자 특별 지침 (최우선 반영)]\n{custom}"
-
-    used = ", ".join(f"'{q}'" for q in queries)
-    d = stats.get("dist", {"recent": 0, "mid": 0, "old": 0})
-    
-    joined_blogs = "\n\n".join(
-        f"===== 묶음 {i} =====\n{t}" for i, t in enumerate(extracts, 1)
-    ) if extracts else "수집된 블로그 리뷰/자료가 없습니다."
-
-    local_block = local_text if local_text else "검색된 장소/지도 팩트 정보가 없습니다."
-
-    return f"""'{query}'에 대한 통합 검색 1차 추출 자료입니다.
-(블로그 본문 확보 {stats['crawled']}건 · 수집 시기 {stats.get('span', '-')})
-블로그 시기 분포: 최근 3개월 {d['recent']}건 / 3개월~1년 {d['mid']}건 / 1년 이상 {d['old']}건
-검색어: {used}
-
-{STAGE2_RULES}
-{guide}
-
-[🗺️ 네이버 지도/장소 팩트 정보]
-{local_block}
-
-[📝 1차 추출 자료 (블로그 리뷰)]
-{joined_blogs}
-"""
-
-
-def build_light_context(query: str, mode: str, result: str) -> str:
-    return f"""'{query}'에 대해 네이버 검색 결과를 대량 수집하고 [{mode}] 관점으로 분석한 결과입니다.
-이 분석 결과를 바탕으로 사용자의 후속 질문에 친절하게 답변해 주세요.
-만약 요약된 결과에 명시되지 않은 세부 정보를 묻는다면, "수집된 요약본에는 해당 내용이 없지만, 일반적인 정보로는..." 형태로 당신의 배경 지식을 활용해 유연하게 조언해 주세요.
-
-[분석 결과 요약]
-{result}
-"""
-
-
-# ---------------------------------------------------------------------------
-# Gemini 호출
-# ---------------------------------------------------------------------------
-def _extract(resp) -> str:
-    if not resp.candidates:
-        fb = getattr(resp, "prompt_feedback", None)
-        return f"⚠️ 응답 생성 실패 (차단 가능성)\n\n```\n{fb}\n```"
-    cand = resp.candidates[0]
-    text = "".join(p.text for p in cand.content.parts if hasattr(p, "text"))
-    if not text.strip():
-        return (
-            "⚠️ 응답 본문이 비어 있습니다.\n"
-            f"- finish_reason: `{cand.finish_reason}`\n"
-            f"- usage: `{resp.usage_metadata}`"
-        )
-    return text
-
-
-def call_model(prompt: str, model_name: str, max_tokens: int = MAX_OUTPUT_TOKENS) -> str:
-    model = make_model(model_name, max_tokens)
-    for attempt in range(MAX_RETRIES):
-        try:
-            return _extract(model.generate_content(prompt))
-        except gexc.ResourceExhausted:
-            if attempt == MAX_RETRIES - 1:
-                raise
-            time.sleep(RETRY_WAIT)
-    raise RuntimeError("unreachable")
-
-
-def continue_chat(history: list[dict], question: str, model_name: str) -> str:
-    chat = make_model(model_name).start_chat(history=history)
-    for attempt in range(MAX_RETRIES):
-        try:
-            return _extract(chat.send_message(question))
-        except gexc.ResourceExhausted:
-            if attempt == MAX_RETRIES - 1:
-                raise
-            time.sleep(RETRY_WAIT)
-    raise RuntimeError("unreachable")
-
-
-# ---------------------------------------------------------------------------
-# 파이프라인
-# ---------------------------------------------------------------------------
-def run_pipeline(query: str, mode: str, custom: str, model_name: str, progress, status):
-    meta: dict = {}
-
-    status.write("① 네이버 블로그 및 지도 통합 검색 중...")
-    try:
-        items, local_text, queries, stats = collect(query, mode)
-    except Exception as e:
-        return f"❌ 수집 실패: {type(e).__name__}: {e}", meta, None
-
-    # 블로그와 지도 둘 다 결과가 없을 때만 차단
-    if not items and stats.get("local_count", 0) == 0:
-        return "⚠️ 블로그 및 장소/지도 검색 결과가 모두 없습니다.", meta, None
-
-    meta.update(stats)
-    progress.progress(0.25)
-
-    # 1단계 (블로그 추출)
-    extracts = []
-    failed = 0
-    n = 0
-
-    if items:
-        chunks = [items[i:i + CHUNK_SIZE] for i in range(0, len(items), CHUNK_SIZE)]
-        n = len(chunks)
-        
-        for i, chunk in enumerate(chunks, 1):
-            status.write(f"② 블로그 자료 추출 중... ({i}/{n} 묶음)")
-            p = build_stage1_prompt(query, format_chunk(chunk, (i - 1) * CHUNK_SIZE), i, n)
-            try:
-                extracts.append(call_model(p, model_name, STAGE1_MAX_TOKENS))
-            except gexc.ResourceExhausted as e:
-                failed += 1
-                if not extracts:
-                    err_msg = f"❌ 쿼터/결제 오류\n\n```\n{getattr(e, 'message', str(e))}\n```"
-                    return err_msg, meta, None
-            except Exception:
-                failed += 1
-            progress.progress(0.25 + 0.55 * i / n)
-    else:
-        # 블로그 정보가 아예 없는 경우
-        status.write("② 블로그 리뷰가 없어 지도 팩트 정보만으로 분석을 준비합니다...")
-        progress.progress(0.8)
-
-    meta["chunks"] = n
-    meta["chunk_failed"] = failed
-    meta["api_calls"] = len(extracts) + 1
-
-    # 2단계 (종합 분석)
-    status.write("③ 최종 통합 분석 중...")
-    p2 = build_stage2_prompt(query, mode, extracts, custom, queries, stats, local_text)
-    meta["stage2_chars"] = len(p2)
-
-    try:
-        result = call_model(p2, model_name)
-    except gexc.ResourceExhausted as e:
-        detail = "\n".join(str(d) for d in (getattr(e, "details", []) or []))
-        err_msg = f"❌ 쿼터/결제 오류\n\n```\n{getattr(e, 'message', str(e))}\n\n{detail}\n```"
-        return err_msg, meta, None
-    except Exception as e:
-        return f"❌ 분석 오류: {type(e).__name__}: {e}", meta, None
-
-    progress.progress(1.0)
-    return result, meta, extracts
-
-
-# ---------------------------------------------------------------------------
-# 세션 상태
-# ---------------------------------------------------------------------------
-st.session_state.setdefault("ctx", None)
-st.session_state.setdefault("turns", [])
-
-
-def build_history(ctx: dict, carry_raw: bool) -> list[dict]:
-    if carry_raw and ctx.get("extracts"):
-        joined = "\n\n".join(
-            f"===== 묶음 {i} =====\n{t}" for i, t in enumerate(ctx["extracts"], 1)
-        )
-        opener = (
-            f"'{ctx['query']}'에 대한 검색 수집 자료의 1차 추출 결과입니다.\n"
-            f"이어지는 질문에 이 자료를 근거로 답하세요.\n\n{joined}"
-        )
-    else:
-        opener = build_light_context(ctx["query"], ctx["mode"], ctx["result"])
-
-    history = [
-        {"role": "user", "parts": [opener]},
-        {"role": "model", "parts": [ctx["result"]]},
-    ]
-    for q, a in st.session_state.turns:
-        history.append({"role": "user", "parts": [q]})
-        history.append({"role": "model", "parts": [a]})
-    return history
-
-
-# ---------------------------------------------------------------------------
-# UI
-# ---------------------------------------------------------------------------
-st.set_page_config(page_title="네이버 통합 AI 분석기", page_icon="🔍")
-st.title("🔍 네이버 다목적 AI 분석기 (지도 통합)")
-st.caption("블로그 본문 분석과 지도(Local) 팩트 정보를 결합하여 더욱 신뢰성 있는 결과를 제공합니다.")
-
-with st.sidebar:
-    st.subheader("🤖 모델")
-
-    try:
-        available = list_text_models()
-    except Exception as e:
-        available = []
-        st.error(f"모델 목록 조회 실패: {e}")
-
-    if available:
-        selected_model = st.selectbox(
-            "사용할 모델",
-            options=available,
-            index=default_model_index(available),
-            help="Lite 계열은 RPD 여유가 크고, 상위 모델은 정확도가 높습니다.",
-        )
-        
-        # --- 선택된 모델의 무료 한도 표시 ---
-        free_limits = {
-            "3.5-flash-lite": "🟢 하루 1,000회 / 분당 15회",
-            "2.5-flash": "🟢 하루 1,500회 / 분당 15회",
-            "3.5-flash": "🔴 하루 20회 / 분당 5회",
-            "3.7-flash": "🔴 하루 20회 / 분당 5회",
-            "pro": "🔴 하루 50회 / 분당 2회"
-        }
-        
-        limit_text = "일일 및 분당 한도 제한 있음"
-        for key, text in free_limits.items():
-            if key in selected_model.lower():
-                limit_text = text
-                break
-                
-        st.info(f"**현재 모델 무료 한도**\n\n{limit_text}")
-        
-        st.caption(f"전체 {len(available)}개 모델 사용 가능")
-    else:
-        selected_model = st.text_input("모델 이름 직접 입력", value=MODEL_PREFERENCES[0])
-
-    if st.button("🔁 모델 목록 새로고침"):
-        list_text_models.clear()
-        st.rerun()
-
-    st.divider()
-    st.subheader("⚙️ 설정")
-    st.caption(
-        f"수집 {MAX_TOTAL_ITEMS}건 · 본문 {MAX_BODY_CHARS:,}자\n\n"
-        f"시기 배분 최근 {int(STRATA_RATIO['recent']*100)}% / "
-        f"중기 {int(STRATA_RATIO['mid']*100)}% / "
-        f"장기 {int(STRATA_RATIO['old']*100)}%\n\n"
-        f"분석당 API 호출 약 {math.ceil(MAX_TOTAL_ITEMS / CHUNK_SIZE) + 1}회"
-    )
-    carry_raw = st.checkbox(
-        "후속 질문에 추출 자료 포함", value=False,
-        help="켜면 정확하지만 매 질문마다 토큰 소모가 큽니다.",
-    )
-
-    if st.button("🗑️ 캐시 비우기"):
-        st.cache_data.clear()
-        st.success("캐시를 비웠습니다.")
-    if st.button("🔄 대화 초기화"):
-        st.session_state.ctx = None
-        st.session_state.turns = []
-        st.rerun()
-
-mode = st.radio("어떤 목적으로 검색하시나요?", MODES)
-
-query = st.text_input("🔍 네이버 검색어 (핵심 키워드만)", placeholder="예: 삼척 해변 맛집")
-
-custom_instruction = st.text_area(
-    "🗣️ 추가 상황 및 요청사항 (선택)",
-    placeholder="예: 이번 주말에 여행 가는데, 주차하기 편하고 조용한 분위기인 곳으로 2~3곳만 골라줘."
-)
-
-if query.strip():
-    st.caption("확장 검색어: " + " · ".join(expand_queries(query, mode)))
-
-if st.button("분석 시작하기", type="primary"):
-    if not query.strip():
-        st.warning("검색어를 입력해주세요.")
-    elif not selected_model:
-        st.warning("사용할 모델을 선택해주세요.")
-    else:
-        progress = st.progress(0.0)
-        status = st.empty()
-        result, meta, extracts = run_pipeline(
-            query, mode, custom_instruction, selected_model, progress, status
-        )
-        progress.empty()
-        status.empty()
-
-        st.session_state.turns = []
-        st.session_state.ctx = {
-            "query": query, "mode": mode, "model": selected_model,
-            "result": result, "extracts": extracts, "meta": meta,
-        }
-
-ctx = st.session_state.ctx
-
-if ctx:
-    st.divider()
-    st.markdown("### 📊 분석 결과")
-
-    m = ctx["meta"]
-    bits = [f"`{ctx['model']}`"]
-    if m.get("total"):
-        bits.append(f"블로그 수집 {m['total']}/{m.get('pool', '?')}건")
-    if m.get("crawled") is not None:
-        bits.append(f"본문 {m['crawled']}건")
-    if m.get("local_count"):
-        bits.append(f"지도 연동 {m['local_count']}건")
-    if m.get("api_calls"):
-        bits.append(f"API 호출 {m['api_calls']}회")
-    st.caption(" · ".join(bits))
-
-    if m.get("dist") and m.get("total", 0) > 0:
-        d = m["dist"]
-        st.caption(
-            f"블로그 시기 분포 — 최근 3개월 {d['recent']}건 · "
-            f"3개월~1년 {d['mid']}건 · 1년 이상 {d['old']}건 "
-            f"({m.get('span', '-')})"
-        )
-    elif m.get("local_count", 0) > 0:
-        st.info("💡 블로그 리뷰 정보가 없어 네이버 지도 기본 정보만으로 분석되었습니다.")
-
-    if m.get("chunk_failed"):
-        st.warning(f"{m['chunk_failed']}개 묶음의 추출이 실패해 일부 자료가 빠졌습니다.")
-
-    st.markdown(ctx["result"])
-
-    if ctx.get("extracts"):
-        with st.expander("🔎 1차 추출 자료 보기 (블로그)"):
-            for i, t in enumerate(ctx["extracts"], 1):
-                st.markdown(f"**묶음 {i}**")
-                st.markdown(t)
-                st.divider()
-
-    for q, a in st.session_state.turns:
-        with st.chat_message("user"):
-            st.markdown(q)
-        with st.chat_message("assistant"):
-            st.markdown(a)
-
-    # 추출 자료가 없어도(지도 정보만으로 분석했어도) 대화는 가능하도록 조건 완화
-    follow = st.chat_input("결과에 대해 이어서 질문해보세요")
-    if follow:
-        with st.chat_message("user"):
-            st.markdown(follow)
-        with st.chat_message("assistant"):
-            with st.spinner("생각 중..."):
-                try:
-                    answer = continue_chat(
-                        build_history(ctx, carry_raw), follow, ctx["model"]
+            naver_id = st.text_input("NAVER API HUB Client ID", key="naver_id_input")
+            naver_secret = st.text_input("NAVER API HUB Client Secret", type="password", key="naver_secret_input")
+        if gemini_key:
+            st.success("Gemini 키 연결됨", icon="✅")
+        else:
+            gemini_key = st.text_input("Gemini API Key", type="password", key="gemini_key_input")
+
+        if os.name == "nt":  # running on the Windows PC, not on Streamlit Cloud
+            with st.expander("📱 휴대폰에서 열기"):
+                url = lan_url()
+                if url:
+                    png = qr_png(url)
+                    if png:
+                        st.image(png, width=180)
+                    st.code(url, language=None)
+                    st.caption(
+                        "휴대폰을 이 PC와 같은 Wi-Fi에 연결하고 카메라로 QR을 찍으세요. "
+                        "열리지 않으면 allow_phone_access.bat을 한 번 실행하세요."
                     )
-                except gexc.ResourceExhausted as e:
-                    err_msg = f"❌ 쿼터/결제 오류\n\n```\n{getattr(e, 'message', str(e))}\n```"
-                    answer = err_msg
-                except Exception as e:
-                    answer = f"❌ 오류: {type(e).__name__}: {e}"
-            st.markdown(answer)
-        st.session_state.turns.append((follow, answer))
+                    if not get_setting("APP_PASSWORD"):
+                        st.warning("같은 Wi-Fi의 누구나 접속할 수 있습니다. .env에 APP_PASSWORD를 설정하세요.")
+                else:
+                    st.caption("이 PC의 네트워크 주소를 찾지 못했습니다.")
+
+        with st.expander("🕘 최근 조사 기록"):
+            records = history.list_records()
+            if not records:
+                st.caption("아직 기록이 없습니다.")
+            for record in records:
+                st.button(
+                    f"{record['created'][5:16]} · {record['topic'][:24]}",
+                    key=f"hist_{record['id']}",
+                    on_click=load_run,
+                    args=(record["id"],),
+                    width="stretch",
+                )
+            if records and os.name != "nt":
+                st.caption("클라우드에서는 앱이 재시작되면 기록이 지워집니다. 필요한 결과는 내려받아 두세요.")
+
+        if get_setting("APP_PASSWORD") and st.button("로그아웃", width="stretch"):
+            st.session_state.clear()
+            st.rerun()
+    return naver_id.strip(), naver_secret.strip(), gemini_key.strip()
+
+
+# ---------------------------------------------------------------- research run
+def _short(exc: Exception) -> str:
+    return str(exc).splitlines()[0][:160]
+
+
+def write_answer(
+    placeholder: Any, gemini_key: str, candidates: list[str], prompt: str, system: str, max_tokens: int
+) -> tuple[str, dict[str, str]]:
+    """Stream the answer into `placeholder`. If the stream dies half-way (server busy),
+    clear the partial text and redo it without streaming, preferring the other models."""
+    meta: dict[str, str] = {}
+    try:
+        with placeholder.container():
+            text = st.write_stream(gemini.generate_stream(
+                gemini_key, candidates, prompt, meta, system=system, max_output_tokens=max_tokens
+            ))
+        return (text if isinstance(text, str) else "".join(map(str, text))), meta
+    except gemini.StreamInterrupted as exc:
+        placeholder.empty()
+        others = [c for c in candidates if c != exc.model_id]
+        with placeholder.container(), st.spinner("응답이 중간에 끊겨 다시 작성하고 있습니다..."):
+            result = gemini.generate(
+                gemini_key, others + [exc.model_id], prompt, system=system, max_output_tokens=max_tokens
+            )
+        placeholder.empty()
+        return result.text, {
+            "model_id": result.model_id, "model_version": result.model_version, "finish_reason": result.finish_reason,
+        }
+
+
+def extract_facts(
+    gemini_key: str, candidates: list[str], topic: str, checklist: list[str], items: list[dict[str, Any]], status: Any
+) -> tuple[list[str], int]:
+    """Stage 1: fact extraction per batch of CHUNK_SIZE, a few batches in parallel."""
+    chunks = [items[i:i + CHUNK_SIZE] for i in range(0, len(items), CHUNK_SIZE)]
+    total = len(chunks)
+
+    def work(index: int) -> str | None:
+        offset = index * CHUNK_SIZE
+        prompt = prompts.build_extract_prompt(
+            topic, checklist, prompts.format_sources(chunks[index], offset=offset), index + 1, total
+        )
+        try:
+            return gemini.generate(gemini_key, candidates, prompt, system=prompts.BASE_RULES, max_output_tokens=8192).text
+        except (gemini.GeminiError, requests.RequestException):
+            return None
+
+    progress = status.progress(0.0, text=f"묶음 0/{total}")
+    results: list[str | None] = [None] * total
+    with ThreadPoolExecutor(max_workers=EXTRACT_WORKERS) as pool:
+        futures = {pool.submit(work, i): i for i in range(total)}
+        done = 0
+        for future in futures:  # submission order; progress is approximate but stable
+            results[futures[future]] = future.result()
+            done += 1
+            progress.progress(done / total, text=f"묶음 {done}/{total}")
+    extracts = [text for text in results if text]
+    return extracts, total - len(extracts)
+
+
+def run_research(
+    *, topic: str, mode: str, request: str, sources: list[str], use_ai_plan: bool, use_body: bool,
+    use_local: bool, custom_queries: list[str], display: int, sort_label: str, analyze_count: int,
+    recency_label: str, question: str, model: str, keys: tuple[str, str, str],
+) -> None:
+    naver_id, naver_secret, gemini_key = keys
+    now = datetime.now().astimezone()
+    today = now.date()
+    status = st.status("조사를 시작합니다...", expanded=True)
+    live = st.empty()
+    try:
+        catalog = cached_models(gemini_key)
+        priority = gemini.free_model_priority(get_setting("GEMINI_FREE_MODELS"))
+        candidates = gemini.build_candidates(model, catalog, priority)
+        max_tokens = gemini.output_token_budget(catalog, candidates)
+
+        # 1) plan: queries + checklist
+        plan = prompts.fallback_plan(topic, mode)
+        if use_ai_plan:
+            status.update(label="AI가 검색어와 확인 항목을 만들고 있습니다...")
+            try:
+                planned = gemini.generate(
+                    gemini_key, candidates, prompts.build_plan_prompt(topic, today, mode, request),
+                    json_mode=True, max_output_tokens=4096,
+                )
+                parsed = prompts.parse_plan(planned.text, topic)
+                if parsed:
+                    plan = parsed
+                else:
+                    status.write("⚠️ AI 검색 계획을 해석하지 못해 기본 검색어를 씁니다.")
+            except gemini.GeminiError as exc:
+                status.write(f"⚠️ AI 검색 계획 실패, 기본 검색어 사용: {_short(exc)}")
+        queries = custom_queries or plan["queries"]
+        status.write("🔍 검색어: " + " / ".join(queries))
+
+        # 2) search (+ map)
+        status.update(label="네이버에서 자료를 모으고 있습니다...")
+        results, stats, errors = collect(queries, sources, naver_id, naver_secret, display, SORT_OPTIONS[sort_label])
+        places: list[dict[str, str]] = []
+        map_note = ""
+        if use_local:
+            try:
+                places = cached_local(topic, naver_id, naver_secret)
+                if not places:
+                    map_note = "지도 검색 결과가 없습니다."
+            except naver.NaverAuthError:
+                map_note = "지도(지역) 검색 API 이용 신청이 안 되어 있어 지도 정보 없이 분석했습니다."
+            except (requests.RequestException, RuntimeError) as exc:
+                map_note = f"지도 검색 실패: {_short(exc)}"
+        filtered, removed = naver.filter_by_recency(results, RECENCY_OPTIONS[recency_label], today)
+        if use_body:
+            analyzed, dist = naver.stratify(filtered, analyze_count, today)
+        else:
+            analyzed = naver.rank_for_analysis(filtered)[:MAX_SNIPPETS_FOR_AI]
+            dist = {b: sum(1 for i in analyzed if naver.age_bucket(i, today) == b) for b in BUCKET_LABELS}
+        chosen = {id(item) for item in analyzed}
+        ordered = analyzed + [i for i in naver.rank_for_analysis(filtered) if id(i) not in chosen]
+        status.write(
+            f"📥 {len(results)}개 수집 → 기간 밖 {removed}개 제외 → 분석 {len(analyzed)}개"
+            + (f" · 지도 {len(places)}곳" if use_local else "")
+        )
+        if errors:
+            status.write(f"⚠️ 일부 검색 실패 {len(errors)}건 (나머지로 계속 진행)")
+        if not analyzed and not places:
+            raise RuntimeError("조건에 맞는 검색 결과가 없습니다. 기간을 넓히거나 검색할 곳·검색어를 바꿔 보세요.")
+
+        # 3) body reading + 4) stage-1 extraction
+        extracts: list[str] = []
+        chunk_failed = 0
+        bodies = 0
+        if use_body and analyzed:
+            status.update(label="블로그 본문을 읽고 있습니다...")
+            bodies = crawler.fetch_bodies(analyzed)
+            status.write(f"📖 블로그 본문 {bodies}개 확보 (나머지는 검색 요약문 사용)")
+            status.update(label="AI가 글에서 사실 정보를 뽑고 있습니다...")
+            extracts, chunk_failed = extract_facts(gemini_key, candidates, topic, plan["checklist"], analyzed, status)
+            if chunk_failed:
+                status.write(f"⚠️ {chunk_failed}개 묶음 추출 실패 (해당 글은 분석에서 빠짐)")
+            if not extracts:
+                status.write("⚠️ 사실 추출이 모두 실패해 요약문 방식으로 분석합니다.")
+
+        # 5) final analysis (streamed)
+        status.update(label="AI가 최종 정리를 하고 있습니다... (아래에 실시간 표시)")
+        common = {"mode": mode, "request": request, "places": places}
+        if extracts:
+            prompt = prompts.build_final_prompt(topic, question, plan, analyzed, extracts, today, dist, **common)
+        else:
+            prompt = prompts.build_summary_prompt(topic, question, plan, analyzed[:MAX_SNIPPETS_FOR_AI], today, **common)
+        summary, meta = write_answer(live, gemini_key, candidates, prompt, prompts.BASE_RULES, max_tokens)
+        live.empty()
+        status.update(label="조사 완료", state="complete", expanded=False)
+    except (gemini.GeminiError, naver.NaverAuthError, RuntimeError, requests.RequestException) as exc:
+        live.empty()
+        status.update(label="조사 실패", state="error", expanded=True)
+        st.error(str(exc))
+        return
+
+    run = {
+        "id": f"{now:%Y%m%d-%H%M%S}-{hashlib.sha1(topic.encode('utf-8')).hexdigest()[:6]}",
+        "created": now.strftime("%Y-%m-%d %H:%M"),
+        "topic": topic,
+        "mode": mode,
+        "mode_label": prompts.MODES[mode]["label"],
+        "request": request,
+        "research_question": question,
+        "plan": plan,
+        "queries": queries,
+        "source_labels": [naver.SOURCES[s]["label"] for s in sources],
+        "sort": sort_label,
+        "recency_label": recency_label,
+        "removed_by_recency": removed,
+        "stats": stats,
+        "errors": errors,
+        "results": ordered,  # analyzed items first, so [n] numbers match everywhere
+        "analyzed_count": len(analyzed),
+        "dist": dist,
+        "use_body": use_body,
+        "bodies_fetched": bodies,
+        "extracts": extracts,
+        "chunk_failed": chunk_failed,
+        "places": places,
+        "map_note": map_note,
+        "summary": summary,
+        "requested_model": model,
+        "model_id": meta.get("model_id", ""),
+        "model_version": meta.get("model_version", ""),
+        "finish_reason": meta.get("finish_reason", ""),
+        "chat": [],
+    }
+    st.session_state["run"] = run
+    st.session_state["page_limit"] = PAGE_SIZE
+    try:
+        history.save(run)
+    except OSError as exc:
+        st.toast(f"조사 기록 저장 실패: {exc}")
+
+
+# ---------------------------------------------------------------- result view
+def render_run(run: dict[str, Any], model: str, gemini_key: str) -> None:
+    results = run["results"]
+    plan = run["plan"]
+    linked, cited, invalid = report.link_citations(run["summary"], results)
+
+    st.divider()
+    st.subheader(f"📋 {run['topic']}")
+    st.caption(f"{run['created']} · {run.get('mode_label', '')} · {' · '.join(run['source_labels'])} · {run['recency_label']}")
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("수집", len(results))
+    c2.metric("분석", run["analyzed_count"])
+    c3.metric("본문", run.get("bodies_fetched", 0))
+    c4.metric("인용", len(cited))
+    dist = run.get("dist") or {}
+    if dist:
+        st.caption("시기 분포 — " + " · ".join(f"{BUCKET_LABELS[k]} {v}" for k, v in dist.items() if v))
+
+    if run["errors"]:
+        with st.expander(f"⚠️ 일부 검색 실패 {len(run['errors'])}건 — 나머지 결과로 분석했습니다"):
+            for error in run["errors"]:
+                st.text(error)
+    if run.get("chunk_failed"):
+        st.warning(f"{run['chunk_failed']}개 묶음의 사실 추출이 실패해 일부 글이 분석에서 빠졌습니다.")
+    with st.expander("검색 상세"):
+        origin = "AI 생성" if plan.get("source") == "ai" else "기본 규칙"
+        st.markdown(f"**검색어** ({origin}): {report.escape_md(' / '.join(run['queries']))}")
+        st.markdown(f"**분류:** {report.escape_md(plan['category'])}")
+        st.markdown(f"**확인 항목:** {report.escape_md(', '.join(plan['checklist']))}")
+        if plan.get("scope_note"):
+            st.markdown(f"**조사 범위:** {report.escape_md(plan['scope_note'])}")
+        if run.get("request"):
+            st.markdown(f"**추가 요청:** {report.escape_md(run['request'])}")
+        for stat in run["stats"]:
+            st.markdown(f"- {stat['source_label']} · {report.escape_md(stat['query'])}: 전체 약 {stat['total']:,}건 중 {stat['collected']}개")
+        if run["removed_by_recency"]:
+            st.caption(f"기간 필터로 {run['removed_by_recency']}개를 뺐습니다.")
+
+    st.markdown("#### 🤖 AI 분석")
+    st.caption(f"분석 모델: {run['model_version'] or run['model_id']}")
+    if run["requested_model"] != gemini.AUTO_FREE_MODEL and run["model_id"] != run["requested_model"]:
+        st.info(f"선택한 {run['requested_model']} 대신 {run['model_id']}로 분석했습니다.")
+    if run["finish_reason"] == "MAX_TOKENS":
+        st.warning("답변이 길이 제한에 걸려 끝부분이 잘렸습니다. 분석 글 수를 줄이거나 기간을 좁혀 다시 조사하세요.")
+    elif run["finish_reason"] not in ("", "STOP"):
+        st.warning(f"답변이 정상적으로 끝나지 않았습니다 (사유: {run['finish_reason']}).")
+    st.markdown(report.for_display(linked))
+    if invalid:
+        st.warning(f"AI가 없는 출처 번호 {invalid}를 썼습니다. 그 문장은 근거가 확인되지 않은 것으로 보세요.")
+    if cited:
+        with st.expander(f"📎 인용된 출처 {len(cited)}개"):
+            st.markdown(report.cited_sources_markdown(results, cited))
+    if run.get("places"):
+        with st.expander(f"🗺️ 지도 정보 {len(run['places'])}곳"):
+            st.markdown(report.places_markdown(run["places"]))
+    elif run.get("map_note"):
+        st.caption(f"🗺️ {run['map_note']}")
+    if run.get("extracts"):
+        with st.expander(f"🔎 1차 추출 자료 ({len(run['extracts'])}묶음)"):
+            for i, text in enumerate(run["extracts"], start=1):
+                st.markdown(f"**묶음 {i}**")
+                st.markdown(report.for_display(report.link_citations(text, results)[0]))
+
+    d1, d2, d3 = st.columns(3)
+    safe_name = "".join(ch for ch in run["topic"] if ch.isalnum() or ch in " _-").strip()[:30] or "report"
+    d1.download_button("📄 보고서(.md)", report.to_markdown(run).encode("utf-8"), f"{safe_name}.md", "text/markdown", width="stretch")
+    d2.download_button("📊 엑셀용(.csv)", report.to_csv(run), f"{safe_name}.csv", "text/csv", width="stretch")
+    d3.download_button("🗂 원본(.json)", report.to_json(run), f"{safe_name}.json", "application/json", width="stretch")
+
+    render_sources(run)
+    render_chat(run, model, gemini_key)
+    st.button("🗑 이 조사 기록 삭제", on_click=delete_run, args=(run["id"],))
+
+
+def render_sources(run: dict[str, Any]) -> None:
+    results = run["results"]
+    if not results:
+        return
+    st.markdown("#### 📚 수집된 자료")
+    st.caption("📖 표시는 본문까지 읽은 글입니다. 나머지는 네이버 검색 API의 짧은 요약문만 사용했습니다.")
+    labels = sorted({item["source_label"] for item in results}, key=SOURCE_ORDER.index)
+    chosen = st.pills("종류", labels, selection_mode="multi", default=labels, key=f"src_filter_{run['id']}")
+    hide_ads = st.toggle("광고·협찬 의심 글 숨기기", key=f"hide_ads_{run['id']}")
+    visible = [
+        (number, item) for number, item in enumerate(results, start=1)
+        if item["source_label"] in (chosen or []) and not (hide_ads and item["ad_flag"] == "sponsored")
+    ]
+    limit = st.session_state.get("page_limit", PAGE_SIZE)
+    for number, item in visible[:limit]:
+        with st.container(border=True):
+            st.markdown(report.source_line(number, item))
+            note = "" if number <= run["analyzed_count"] else " (AI 분석에 쓰지 않음)"
+            st.caption(report.escape_md(item["description"]) + note)
+    if len(visible) > limit:
+        if st.button(f"더 보기 ({len(visible) - limit}개 남음)", width="stretch"):
+            st.session_state["page_limit"] = limit + PAGE_SIZE
+            st.rerun()
+
+
+def render_chat(run: dict[str, Any], model: str, gemini_key: str) -> None:
+    results = run["results"]
+    st.markdown("#### 💬 추가 질문")
+    st.caption("새로 검색하지 않고, 위에서 모은 자료 안에서 답합니다. 자료에 없는 내용은 '일반 정보'로 구분해 답합니다.")
+    for message in run["chat"]:
+        with st.chat_message(message["role"]):
+            st.markdown(report.for_display(report.link_citations(message["content"], results)[0]))
+
+    question = st.chat_input("예: 주차 편한 곳만 골라줘 / 가장 많이 나온 단점은?")
+    if not question:
+        return
+    with st.chat_message("user"):
+        st.markdown(report.for_display(question))
+    analyzed = results[: run["analyzed_count"]]
+    try:
+        catalog = cached_models(gemini_key)
+        candidates = gemini.build_candidates(model, catalog, gemini.free_model_priority(get_setting("GEMINI_FREE_MODELS")))
+        with st.chat_message("assistant"):
+            answer, _ = write_answer(
+                st.empty(), gemini_key, candidates,
+                prompts.build_followup_prompt(
+                    run["topic"], analyzed, run["summary"], run["chat"], question, datetime.now().date(),
+                    extracts=run.get("extracts"), places=run.get("places"),
+                ),
+                prompts.FOLLOWUP_RULES, gemini.output_token_budget(catalog, candidates),
+            )
+    except (gemini.GeminiError, requests.RequestException) as exc:
+        st.error(str(exc))
+        return
+    run["chat"] += [{"role": "user", "content": question}, {"role": "assistant", "content": str(answer)}]
+    try:
+        history.save(run)
+    except OSError:
+        pass
+    st.rerun()  # redraw so citations in the new answer become links
+
+
+# ---------------------------------------------------------------- page
+require_password()
+naver_id, naver_secret, gemini_key = sidebar()
+
+st.title("🔎 네이버 AI 조사기")
+st.caption("네이버 블로그 본문과 지도 정보를 모아 AI가 출처와 함께 정리합니다.")
+
+mode = st.pills(
+    "목적", options=list(prompts.MODES), format_func=lambda key: prompts.MODES[key]["label"],
+    selection_mode="single", default=prompts.AUTO, key="mode",
+) or prompts.AUTO
+
+with st.form("search_form", border=False):
+    topic = st.text_input(
+        "무엇을 조사할까요?",
+        key="topic_input",
+        placeholder="예: 삼척 해변 맛집 / 히어로보드게임카페 석촌호수점 쿠폰",
+    )
+    with st.expander("🗣️ 추가 요청사항 (선택)"):
+        request = st.text_area(
+            "추가 요청사항", key="request_input", height=80, label_visibility="collapsed",
+            placeholder="예: 이번 주말에 가는데, 주차 편하고 조용한 곳으로 2~3곳만 골라줘.",
+        )
+    start = st.form_submit_button("🔎 검색하고 AI로 정리하기", type="primary", width="stretch")
+
+with st.expander("⚙️ 상세 설정"):
+    sources = st.pills(
+        "검색할 곳", options=list(naver.SOURCES), format_func=lambda key: naver.SOURCES[key]["label"],
+        selection_mode="multi", default=["blog"], key="sources",
+    )
+    st.caption("카페·지식iN·뉴스는 NAVER API HUB에서 해당 검색 API를 이용 신청해야 결과가 나옵니다.")
+    use_body = st.toggle("블로그 본문까지 읽기 (정확도↑, 1~2분 소요)", value=True, key="use_body")
+    use_local = st.toggle(
+        "네이버 지도 정보 함께 보기", value=prompts.MODES[mode]["use_local"], key=f"use_local_{mode}",
+    )
+    use_ai_plan = st.toggle("AI가 검색어와 확인 항목 만들기", value=True, key="use_ai_plan")
+
+    rule_queries = prompts.suggest_search_queries(topic, mode)
+    custom_queries: list[str] = []
+    if st.checkbox("검색어를 직접 입력할게요", key="custom_queries_enabled"):
+        topic_key = hashlib.sha1(f"{mode}:{topic}".encode("utf-8")).hexdigest()[:12]
+        text = st.text_area(
+            "검색어 (한 줄에 하나)", value="\n".join(rule_queries), height=120, key=f"custom_queries_{topic_key}"
+        )
+        custom_queries = [q.strip() for q in text.splitlines() if q.strip()]
+    elif topic.strip():
+        st.caption("검색할 때 AI가 검색어를 만듭니다. 실패하면 아래 기본 검색어를 씁니다." if use_ai_plan else "아래 검색어로 검색합니다.")
+        st.code("\n".join(rule_queries), language=None)
+
+    col1, col2 = st.columns(2)
+    display = col1.selectbox("검색어당 수집 개수", [10, 20, 30, 50, 100], index=2)
+    sort_label = col2.selectbox("정렬", list(SORT_OPTIONS))
+    col3, col4 = st.columns(2)
+    analyze_count = col3.selectbox(
+        "분석할 글 수", [30, 60, 100], index=2, disabled=not use_body,
+        help="본문 읽기를 켰을 때 시기별로 고르게(최근 3개월 40% · 1년 이내 40% · 그 이전 20%) 뽑습니다.",
+    )
+    recency_label = col4.selectbox("기간", list(RECENCY_OPTIONS), help="카페·지식iN은 날짜가 없어 항상 포함됩니다.")
+    if use_body:
+        calls = -(-analyze_count // CHUNK_SIZE) + 1 + (1 if use_ai_plan else 0)
+        st.caption(f"조사 1번에 Gemini 호출 약 {calls}회")
+
+    default_question = prompts.default_research_question(topic)
+    research_question = default_question
+    if st.checkbox("AI 분석 질문을 직접 쓸게요", key="custom_question_enabled"):
+        question_key = hashlib.sha1(topic.encode("utf-8")).hexdigest()[:12]
+        research_question = st.text_area("AI 분석 질문", value=default_question, height=110, key=f"custom_question_{question_key}").strip() or default_question
+
+    st.markdown("**AI 모델**")
+    catalog: list[dict[str, Any]] = []
+    if gemini_key:
+        if st.button("모델 목록 새로고침", width="stretch"):
+            cached_models.clear()
+        try:
+            catalog = cached_models(gemini_key)
+        except (gemini.GeminiError, requests.RequestException) as exc:
+            st.caption(f"모델 목록 조회 실패: {_short(exc)}")
+    options = [gemini.AUTO_FREE_MODEL] + [m["id"] for m in catalog]
+    labels = {gemini.AUTO_FREE_MODEL: "자동 선택 · 무료 등급 우선 (권장)"}
+    labels.update({m["id"]: f"{m['display_name']} · {m['id']}" for m in catalog})
+    configured_model = get_setting("GEMINI_MODEL", gemini.AUTO_FREE_MODEL)
+    model = st.selectbox(
+        "분석 모델", options, index=options.index(configured_model) if configured_model in options else 0,
+        format_func=lambda value: labels.get(value, value),
+    )
+    if model != gemini.AUTO_FREE_MODEL:
+        st.caption("직접 고른 모델은 무료 한도가 작거나 유료일 수 있습니다. Google AI Studio의 Rate limits를 확인하세요.")
+
+if start:
+    if not topic.strip():
+        st.error("먼저 조사 주제를 입력하세요.")
+    elif not sources:
+        st.error("상세 설정에서 검색할 곳을 하나 이상 고르세요.")
+    elif not naver_id or not naver_secret:
+        st.error("NAVER API HUB 키가 없습니다. 사이드바에서 입력하거나 .env / Secrets에 저장하세요.")
+    elif not gemini_key:
+        st.error("Gemini API 키가 없습니다. 사이드바에서 입력하거나 .env / Secrets에 저장하세요.")
+    else:
+        run_research(
+            topic=topic.strip(), mode=mode, request=request.strip(), sources=list(sources),
+            use_ai_plan=use_ai_plan, use_body=use_body, use_local=use_local, custom_queries=custom_queries,
+            display=int(display), sort_label=sort_label, analyze_count=int(analyze_count),
+            recency_label=recency_label, question=research_question, model=model,
+            keys=(naver_id, naver_secret, gemini_key),
+        )
+
+if st.session_state.get("run"):
+    render_run(st.session_state["run"], model, gemini_key)

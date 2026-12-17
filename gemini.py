@@ -1,0 +1,294 @@
+"""Google Gemini REST client: live model discovery, free-model fallback, streaming."""
+from __future__ import annotations
+
+import json
+import random
+import re
+import time
+from collections.abc import Iterator
+from dataclasses import dataclass
+from typing import Any
+
+import requests
+
+API_VERSION = "v1beta"  # keep discovery and generation on the same API version
+API_BASE = f"https://generativelanguage.googleapis.com/{API_VERSION}"
+AUTO_FREE_MODEL = "auto-free"
+RETRIABLE_CODES = {408, 429, 500, 502, 503, 504}
+MAX_RETRIES_PER_MODEL = 3
+MAX_OUTPUT_TOKENS_CAP = 16384
+
+# Fallback order when GEMINI_FREE_MODELS is not set in .env / secrets.
+# Edit the setting instead of this list when Google changes its free tier.
+DEFAULT_FREE_MODEL_PRIORITY = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-4-hydrogen",
+    "gemini-3.1-flash-lite",
+]
+EXCLUDED_MODEL_TERMS = (
+    "-tts", "-live", "-image", "embedding", "transcribe", "translate",
+    "robotics", "veo", "nano-banana", "audio", "imagegen", "image-gen",
+)
+
+
+class GeminiError(RuntimeError):
+    pass
+
+
+class StreamInterrupted(GeminiError):
+    """The answer stopped after part of it was already shown."""
+
+    def __init__(self, message: str, model_id: str):
+        super().__init__(message)
+        self.model_id = model_id
+
+
+@dataclass
+class GenerationResult:
+    text: str
+    model_id: str
+    model_version: str
+    finish_reason: str
+
+
+def free_model_priority(setting: str) -> list[str]:
+    models = [m.strip() for m in (setting or "").split(",") if m.strip()]
+    return models or list(DEFAULT_FREE_MODEL_PRIORITY)
+
+
+def _model_sort_key(model_id: str) -> tuple[int, ...]:
+    return tuple(int(n) for n in re.findall(r"\d+", model_id)) or (0,)
+
+
+def list_models(api_key: str) -> list[dict[str, Any]]:
+    """Models that support generateContent for this key, newest version first."""
+    models: dict[str, dict[str, Any]] = {}
+    page_token: str | None = None
+    for _ in range(10):
+        params: dict[str, Any] = {"pageSize": 100}
+        if page_token:
+            params["pageToken"] = page_token
+        response = requests.get(
+            f"{API_BASE}/models", headers={"x-goog-api-key": api_key}, params=params, timeout=30
+        )
+        if response.status_code in (401, 403):
+            raise GeminiError(
+                "Gemini 모델 목록 조회가 거부됐습니다. API 키와 Gemini API 활성화 여부를 확인하세요. "
+                f"HTTP {response.status_code}: {_api_error_message(response)}"
+            )
+        if response.status_code != 200:
+            raise GeminiError(f"Gemini 모델 목록 조회 실패: HTTP {response.status_code}: {_api_error_message(response)}")
+        payload = response.json()
+        for item in payload.get("models", []):
+            methods = item.get("supportedGenerationMethods", []) or []
+            if "generateContent" not in methods:
+                continue
+            model_id = (item.get("baseModelId") or item.get("name", "").removeprefix("models/")).strip()
+            if not model_id.startswith("gemini-"):
+                continue
+            if any(term in model_id.lower() for term in EXCLUDED_MODEL_TERMS):
+                continue
+            models[model_id] = {
+                "id": model_id,
+                "display_name": item.get("displayName", model_id),
+                "input_limit": item.get("inputTokenLimit"),
+                "output_limit": item.get("outputTokenLimit"),
+            }
+        page_token = payload.get("nextPageToken")
+        if not page_token:
+            break
+    return sorted(models.values(), key=lambda m: _model_sort_key(m["id"]), reverse=True)
+
+
+def build_candidates(requested: str, available: list[dict[str, Any]], priority: list[str]) -> list[str]:
+    """Explicit choice first (if it exists), then the free-tier priority list."""
+    available_ids = {m["id"] for m in available}
+    candidates: list[str] = []
+    if requested and requested != AUTO_FREE_MODEL:
+        if requested not in available_ids:
+            raise GeminiError(
+                f"선택한 모델 '{requested}'을(를) 현재 API 키의 모델 목록에서 찾지 못했습니다. "
+                "모델 목록을 새로고침한 뒤 다시 선택하세요."
+            )
+        candidates.append(requested)
+    for model_id in priority:
+        if model_id in available_ids and model_id not in candidates:
+            candidates.append(model_id)
+    if not candidates:
+        raise GeminiError(
+            "자동 사용 목록(GEMINI_FREE_MODELS)에 있는 모델이 현재 API 키에서 하나도 확인되지 않았습니다. "
+            "상세 설정에서 모델을 직접 고르거나 .env의 GEMINI_FREE_MODELS를 갱신하세요."
+        )
+    return candidates
+
+
+def output_token_budget(available: list[dict[str, Any]], candidates: list[str]) -> int:
+    """Largest budget every candidate supports, capped. Thinking tokens share this budget."""
+    limits = [m.get("output_limit") for m in available if m["id"] in candidates]
+    known = [int(x) for x in limits if isinstance(x, int) and x > 0]
+    return min([MAX_OUTPUT_TOKENS_CAP, *known]) if known else 8192
+
+
+def _api_error_message(response: requests.Response) -> str:
+    try:
+        error = response.json().get("error", {})
+        message = error.get("message", response.text)
+        status = error.get("status", "")
+        return f"{message} ({status})" if status else str(message)
+    except (ValueError, AttributeError):
+        return response.text[:800]
+
+
+def _payload(prompt: str, system: str | None, json_mode: bool, max_tokens: int) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": {"maxOutputTokens": max_tokens},
+    }
+    if system:
+        payload["systemInstruction"] = {"parts": [{"text": system}]}
+    if json_mode:
+        payload["generationConfig"]["responseMimeType"] = "application/json"
+    return payload
+
+
+def _backoff(attempt: int) -> None:
+    time.sleep(min(2 ** (attempt - 1), 8) + random.uniform(0, 0.4))
+
+
+def _open(api_key: str, candidates: list[str], payload: dict[str, Any], stream: bool) -> tuple[requests.Response, str]:
+    """POST to the first candidate that answers 200, with bounded retries per model."""
+    headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
+    failures: list[str] = []
+    for candidate in candidates:
+        method = "streamGenerateContent?alt=sse" if stream else "generateContent"
+        url = f"{API_BASE}/models/{candidate}:{method}"
+        for attempt in range(1, MAX_RETRIES_PER_MODEL + 1):
+            try:
+                response = requests.post(url, headers=headers, json=payload, timeout=(20, 180), stream=stream)
+            except requests.RequestException as exc:
+                failures.append(f"{candidate}: 네트워크 오류 - {exc}")
+                if attempt < MAX_RETRIES_PER_MODEL:
+                    _backoff(attempt)
+                    continue
+                break
+            if response.status_code == 200:
+                return response, candidate
+            detail = _api_error_message(response)
+            response.close()
+            failures.append(f"{candidate}: HTTP {response.status_code} - {detail}")
+            if response.status_code in RETRIABLE_CODES:
+                if attempt < MAX_RETRIES_PER_MODEL:
+                    _backoff(attempt)
+                    continue
+                break  # try the next model
+            if response.status_code == 404:
+                break
+            if response.status_code in (400, 401, 403):
+                raise GeminiError(
+                    f"Gemini 요청이 거부됐습니다. HTTP {response.status_code}: {detail}\n"
+                    "API 키, 프로젝트 권한, 모델 접근 권한을 확인하세요."
+                )
+            break
+    raise GeminiError(
+        "Gemini 모델로 응답을 받지 못했습니다.\n"
+        f"시도한 모델: {', '.join(candidates)}\n" + "\n".join(failures[-8:]) +
+        "\n\n503은 서버 혼잡, 429는 분당/일일 한도 초과일 수 있습니다. 잠시 후 다시 시도하세요."
+    )
+
+
+def parse_chunk(data: dict[str, Any]) -> tuple[str, str, str]:
+    """(text, finish_reason, model_version) from one response or stream chunk."""
+    if "error" in data:
+        raise GeminiError(f"Gemini 오류: {data['error'].get('message', data['error'])}")
+    candidates = data.get("candidates") or []
+    version = data.get("modelVersion") or ""
+    if not candidates:
+        block = (data.get("promptFeedback") or {}).get("blockReason")
+        if block:
+            raise GeminiError(f"Gemini가 요청을 차단했습니다: {block}")
+        return "", "", version
+    first = candidates[0]
+    parts = (first.get("content") or {}).get("parts") or []
+    text = "".join(
+        p.get("text", "") for p in parts if isinstance(p, dict) and p.get("text") and not p.get("thought")
+    )
+    return text, first.get("finishReason") or "", version
+
+
+def generate(
+    api_key: str,
+    candidates: list[str],
+    prompt: str,
+    *,
+    system: str | None = None,
+    json_mode: bool = False,
+    max_output_tokens: int = 8192,
+) -> GenerationResult:
+    response, model_id = _open(api_key, candidates, _payload(prompt, system, json_mode, max_output_tokens), stream=False)
+    text, finish, version = parse_chunk(response.json())
+    if not text.strip():
+        raise GeminiError(f"{model_id}: 빈 응답 (finishReason={finish or '없음'})")
+    return GenerationResult(text.strip(), model_id, version or model_id, finish)
+
+
+def generate_stream(
+    api_key: str,
+    candidates: list[str],
+    prompt: str,
+    meta: dict[str, str],
+    *,
+    system: str | None = None,
+    max_output_tokens: int = 8192,
+) -> Iterator[str]:
+    """Yield text as it arrives. `meta` receives model_id, model_version, finish_reason.
+
+    Gemini can accept the request (HTTP 200) and then send an error event such as
+    "high demand" as the first chunk. If that happens before any text was shown,
+    retry the same model once more, then move on to the next candidate.
+    """
+    payload = _payload(prompt, system, False, max_output_tokens)
+    remaining = list(candidates)
+    early_failures: dict[str, int] = {}
+    messages: list[str] = []
+    while remaining:
+        response, model_id = _open(api_key, remaining, payload, stream=True)
+        meta.update(model_id=model_id, model_version=model_id, finish_reason="")
+        response.encoding = "utf-8"
+        produced = False
+        failure = ""
+        try:
+            for line in response.iter_lines(decode_unicode=True):
+                if not line or not line.startswith("data:"):
+                    continue
+                try:
+                    text, finish, version = parse_chunk(json.loads(line[5:].strip()))
+                except (GeminiError, ValueError) as exc:
+                    if produced:
+                        raise StreamInterrupted(f"답변 도중 오류로 중단됐습니다: {exc}", model_id) from exc
+                    failure = str(exc)
+                    break
+                if version:
+                    meta["model_version"] = version
+                if finish:
+                    meta["finish_reason"] = finish
+                if text:
+                    produced = True
+                    yield text
+        except requests.RequestException as exc:
+            if produced:
+                raise StreamInterrupted(f"답변 도중 연결이 끊겼습니다: {exc}", model_id) from exc
+            failure = f"네트워크 오류 - {exc}"
+        finally:
+            response.close()
+        if produced:
+            return
+        messages.append(f"{model_id}: {failure or '빈 응답 (finishReason=' + (meta.get('finish_reason') or '없음') + ')'}")
+        early_failures[model_id] = early_failures.get(model_id, 0) + 1
+        if early_failures[model_id] >= 2:
+            remaining.remove(model_id)
+        _backoff(sum(early_failures.values()))
+    raise GeminiError(
+        "모든 모델이 응답하지 못했습니다. 잠시 후 다시 시도하세요.\n" + "\n".join(messages[-8:])
+    )
