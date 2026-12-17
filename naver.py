@@ -18,6 +18,7 @@ SOURCES: dict[str, dict[str, str]] = {
     "cafearticle": {"label": "카페", "path": "cafearticle"},
     "kin": {"label": "지식iN", "path": "kin"},
     "news": {"label": "뉴스", "path": "news"},
+    "webkr": {"label": "웹문서", "path": "webkr"},
 }
 
 AD_LABELS = {"sponsored": "광고·협찬 의심", "self_paid": "내돈내산 표기"}
@@ -151,7 +152,7 @@ def search_local(
         params={"query": query, "display": max(1, min(display, 5)), "format": "json"},
         timeout=15,
     )
-    _check(response, "지도")
+    _check(response, "지도(지역)")
     places = []
     for raw in response.json().get("items", []) or []:
         name = clean_markup(raw.get("title"))

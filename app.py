@@ -573,7 +573,7 @@ with st.expander("⚙️ 상세 설정"):
         "검색할 곳", options=list(naver.SOURCES), format_func=lambda key: naver.SOURCES[key]["label"],
         selection_mode="multi", default=["blog"], key="sources",
     )
-    st.caption("카페·지식iN·뉴스는 NAVER API HUB에서 해당 검색 API를 이용 신청해야 결과가 나옵니다.")
+    st.caption("카페·지식iN·뉴스는 NAVER API HUB의 Application에서 해당 API를 켜야 결과가 나옵니다. 웹문서·카페·지식iN은 날짜가 없습니다.")
     use_body = st.toggle("블로그 본문까지 읽기 (정확도↑, 1~2분 소요)", value=True, key="use_body")
     use_local = st.toggle(
         "네이버 지도 정보 함께 보기", value=prompts.MODES[mode]["use_local"], key=f"use_local_{mode}",
@@ -600,7 +600,7 @@ with st.expander("⚙️ 상세 설정"):
         "분석할 글 수", [30, 60, 100], index=2, disabled=not use_body,
         help="본문 읽기를 켰을 때 시기별로 고르게(최근 3개월 40% · 1년 이내 40% · 그 이전 20%) 뽑습니다.",
     )
-    recency_label = col4.selectbox("기간", list(RECENCY_OPTIONS), help="카페·지식iN은 날짜가 없어 항상 포함됩니다.")
+    recency_label = col4.selectbox("기간", list(RECENCY_OPTIONS), help="웹문서·카페·지식iN은 날짜가 없어 항상 포함됩니다.")
     if use_body:
         calls = -(-analyze_count // CHUNK_SIZE) + 1 + (1 if use_ai_plan else 0)
         st.caption(f"조사 1번에 Gemini 호출 약 {calls}회")
