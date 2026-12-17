@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import html
 import io
 import ipaddress
 import os
@@ -20,6 +21,7 @@ from typing import Any
 import requests
 import streamlit as st
 
+import config
 import crawler
 import gemini
 import history
@@ -37,18 +39,57 @@ SORT_OPTIONS = {"정확도+최신 혼합 (권장)": ["sim", "date"], "정확도�
 SOURCE_ORDER = [naver.SOURCES[k]["label"] for k in naver.SOURCES]
 BUCKET_LABELS = {"recent": "최근 3개월", "mid": "3개월~1년", "old": "1년 이상", "undated": "날짜 없음"}
 
-st.set_page_config(page_title="네이버 AI 조사기", page_icon="🔎", layout="centered", initial_sidebar_state="collapsed")
+MODE_ICONS = {
+    prompts.AUTO: ":material/auto_awesome:", "food": ":material/restaurant:",
+    "tech": ":material/devices:", "travel": ":material/flight_takeoff:",
+}
+
+st.set_page_config(
+    page_title="네이버 리서치", page_icon=":material/travel_explore:", layout="centered",
+    initial_sidebar_state="collapsed",
+)
+# Colours, radius and borders come from .streamlit/config.toml; this adds type and layout.
 st.markdown(
     """<style>
-    .block-container {max-width: 900px; padding-top: 1.2rem; padding-bottom: 6rem;}
-    .stMarkdown table {display: block; overflow-x: auto;}
+    @import url('https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css');
+    .stApp, .stApp p, .stApp li, .stApp label, .stApp input, .stApp textarea, .stApp button,
+    .stApp h1, .stApp h2, .stApp h3, .stApp h4, .stApp td, .stApp th, .stApp summary {
+      font-family: 'Pretendard Variable', Pretendard, -apple-system, BlinkMacSystemFont, system-ui,
+                   'Apple SD Gothic Neo', 'Malgun Gothic', sans-serif !important;
+    }
+    .stApp {letter-spacing: -0.01em;}
+    header[data-testid="stHeader"] {background: transparent;}
+    div[data-testid="stDecoration"] {display: none;}
+    .block-container {max-width: 820px; padding-top: 2.2rem; padding-bottom: 6rem;}
+    .stMarkdown table {display: block; overflow-x: auto; font-size: 0.92rem;}
+    .stMarkdown h3 {font-size: 1.12rem; font-weight: 700; margin-top: 1.4rem;}
+    .stMarkdown h4 {font-size: 1.02rem; font-weight: 700;}
     input, textarea {font-size: 16px !important;}  /* iPhone: no auto-zoom on focus */
+
+    .hero {margin: 0 0 1.4rem;}
+    .hero .eyebrow {font-size: 0.72rem; font-weight: 700; letter-spacing: 0.16em; color: #1F6F5C;}
+    .hero h1 {font-size: 2.1rem; font-weight: 800; letter-spacing: -0.035em; line-height: 1.2; margin: 0.35rem 0 0.4rem; padding: 0;}
+    .hero p {color: #5B635F; margin: 0; font-size: 0.98rem;}
+
+    .result-head {margin: 0.4rem 0 0.2rem;}
+    .result-head .label {font-size: 0.72rem; font-weight: 700; letter-spacing: 0.16em; color: #1F6F5C;}
+    .result-head h2 {font-size: 1.55rem; font-weight: 800; letter-spacing: -0.03em; margin: 0.25rem 0 0.3rem; padding: 0;}
+    .result-head .meta {color: #6B736F; font-size: 0.86rem;}
+    .chips {display: flex; flex-wrap: wrap; gap: 0.4rem; margin: 0.8rem 0 0.4rem;}
+    .chip {background: #FFFFFF; border: 1px solid #E3E5DF; border-radius: 999px; padding: 0.22rem 0.75rem;
+           font-size: 0.84rem; color: #5B635F;}
+    .chip b {color: #1D2321; font-weight: 700; margin-left: 0.2rem;}
+    .section-title {font-size: 0.78rem; font-weight: 700; letter-spacing: 0.14em; color: #6B736F;
+                    margin: 2rem 0 0.6rem; text-transform: uppercase;}
+
+    div[data-testid="stButtonGroup"], div[data-testid="stButtonGroup"] > div {flex-wrap: wrap; row-gap: 0.4rem;}
+
     @media (max-width: 640px) {
-      .block-container {padding-left: 0.8rem; padding-right: 0.8rem;}
+      .block-container {padding-left: 0.9rem; padding-right: 0.9rem; padding-top: 1.4rem;}
+      .hero h1 {font-size: 1.7rem;}
+      .result-head h2 {font-size: 1.3rem;}
       div[data-testid="stButton"] button, div[data-testid="stDownloadButton"] button,
       div[data-testid="stFormSubmitButton"] button {min-height: 2.9rem;}
-      div[data-testid="stMetricValue"] {font-size: 1.4rem;}
-      h1 {font-size: 1.6rem !important;}
     }
     </style>""",
     unsafe_allow_html=True,
@@ -61,7 +102,7 @@ def require_password() -> None:
     password = get_setting("APP_PASSWORD")
     if not password or st.session_state.get("authed"):
         return
-    st.title("🔎 네이버 AI 조사기")
+    st.markdown('<div class="hero"><div class="eyebrow">NAVER RESEARCH</div><h1>네이버 리서치</h1></div>', unsafe_allow_html=True)
     with st.form("login"):
         entered = st.text_input("비밀번호", type="password")
         submitted = st.form_submit_button("들어가기", type="primary", width="stretch")
@@ -158,22 +199,30 @@ def delete_run(run_id: str) -> None:
 
 def sidebar() -> tuple[str, str, str]:
     with st.sidebar:
-        st.subheader("API 연결")
+        st.markdown('<div class="section-title" style="margin-top:0">연결 상태</div>', unsafe_allow_html=True)
         naver_id = get_setting("NAVER_API_KEY_ID")
         naver_secret = get_setting("NAVER_API_KEY")
         gemini_key = get_setting("GEMINI_API_KEY")
         if naver_id and naver_secret:
-            st.success("NAVER 키 연결됨", icon="✅")
+            st.markdown(":material/check_circle: NAVER 검색")
         else:
+            st.markdown(":red[:material/error:] NAVER 키 없음")
             naver_id = st.text_input("NAVER API HUB Client ID", key="naver_id_input")
             naver_secret = st.text_input("NAVER API HUB Client Secret", type="password", key="naver_secret_input")
         if gemini_key:
-            st.success("Gemini 키 연결됨", icon="✅")
+            st.markdown(":material/check_circle: Gemini AI")
         else:
+            st.markdown(":red[:material/error:] Gemini 키 없음")
             gemini_key = st.text_input("Gemini API Key", type="password", key="gemini_key_input")
+        names = config.secret_names()
+        if names and not (naver_id and naver_secret and gemini_key):
+            st.caption(
+                "Secrets에 있는 이름: " + ", ".join(names) +
+                " — 키 이름을 NAVER_CLIENT_ID, NAVER_CLIENT_SECRET, GEMINI_API_KEY로 맞춰 주세요."
+            )
 
         if os.name == "nt":  # running on the Windows PC, not on Streamlit Cloud
-            with st.expander("📱 휴대폰에서 열기"):
+            with st.expander("휴대폰에서 열기", icon=":material/smartphone:"):
                 url = lan_url()
                 if url:
                     png = qr_png(url)
@@ -189,7 +238,7 @@ def sidebar() -> tuple[str, str, str]:
                 else:
                     st.caption("이 PC의 네트워크 주소를 찾지 못했습니다.")
 
-        with st.expander("🕘 최근 조사 기록"):
+        with st.expander("최근 조사 기록", icon=":material/history:"):
             records = history.list_records()
             if not records:
                 st.caption("아직 기록이 없습니다.")
@@ -204,7 +253,7 @@ def sidebar() -> tuple[str, str, str]:
             if records and os.name != "nt":
                 st.caption("클라우드에서는 앱이 재시작되면 기록이 지워집니다. 필요한 결과는 내려받아 두세요.")
 
-        if get_setting("APP_PASSWORD") and st.button("로그아웃", width="stretch"):
+        if get_setting("APP_PASSWORD") and st.button("로그아웃", icon=":material/logout:", width="stretch"):
             st.session_state.clear()
             st.rerun()
     return naver_id.strip(), naver_secret.strip(), gemini_key.strip()
@@ -299,11 +348,11 @@ def run_research(
                 if parsed:
                     plan = parsed
                 else:
-                    status.write("⚠️ AI 검색 계획을 해석하지 못해 기본 검색어를 씁니다.")
+                    status.write(":material/warning: AI 검색 계획을 해석하지 못해 기본 검색어를 씁니다.")
             except gemini.GeminiError as exc:
-                status.write(f"⚠️ AI 검색 계획 실패, 기본 검색어 사용: {_short(exc)}")
+                status.write(f":material/warning: AI 검색 계획 실패, 기본 검색어 사용: {_short(exc)}")
         queries = custom_queries or plan["queries"]
-        status.write("🔍 검색어: " + " / ".join(queries))
+        status.write(":material/search: 검색어: " + " / ".join(queries))
 
         # 2) search (+ map)
         status.update(label="네이버에서 자료를 모으고 있습니다...")
@@ -328,11 +377,11 @@ def run_research(
         chosen = {id(item) for item in analyzed}
         ordered = analyzed + [i for i in naver.rank_for_analysis(filtered) if id(i) not in chosen]
         status.write(
-            f"📥 {len(results)}개 수집 → 기간 밖 {removed}개 제외 → 분석 {len(analyzed)}개"
+            f":material/inventory_2: {len(results)}개 수집 → 기간 밖 {removed}개 제외 → 분석 {len(analyzed)}개"
             + (f" · 지도 {len(places)}곳" if use_local else "")
         )
         if errors:
-            status.write(f"⚠️ 일부 검색 실패 {len(errors)}건 (나머지로 계속 진행)")
+            status.write(f":material/warning: 일부 검색 실패 {len(errors)}건 (나머지로 계속 진행)")
         if not analyzed and not places:
             raise RuntimeError("조건에 맞는 검색 결과가 없습니다. 기간을 넓히거나 검색할 곳·검색어를 바꿔 보세요.")
 
@@ -343,16 +392,16 @@ def run_research(
         if use_body and analyzed:
             status.update(label="블로그 본문을 읽고 있습니다...")
             bodies = crawler.fetch_bodies(analyzed)
-            status.write(f"📖 블로그 본문 {bodies}개 확보 (나머지는 검색 요약문 사용)")
+            status.write(f":material/article: 블로그 본문 {bodies}개 확보 (나머지는 검색 요약문 사용)")
             status.update(label="AI가 글에서 사실 정보를 뽑고 있습니다...")
             extracts, chunk_failed = extract_facts(gemini_key, candidates, topic, plan["checklist"], analyzed, status)
             if chunk_failed:
-                status.write(f"⚠️ {chunk_failed}개 묶음 추출 실패 (해당 글은 분석에서 빠짐)")
+                status.write(f":material/warning: {chunk_failed}개 묶음 추출 실패 (해당 글은 분석에서 빠짐)")
             if not extracts:
-                status.write("⚠️ 사실 추출이 모두 실패해 요약문 방식으로 분석합니다.")
+                status.write(":material/warning: 사실 추출이 모두 실패해 요약문 방식으로 분석합니다.")
 
         # 5) final analysis (streamed)
-        status.update(label="AI가 최종 정리를 하고 있습니다... (아래에 실시간 표시)")
+        status.update(label="AI가 최종 정리를 하고 있습니다...")
         common = {"mode": mode, "request": request, "places": places}
         if extracts:
             prompt = prompts.build_final_prompt(topic, question, plan, analyzed, extracts, today, dist, **common)
@@ -413,25 +462,27 @@ def render_run(run: dict[str, Any], model: str, gemini_key: str) -> None:
     plan = run["plan"]
     linked, cited, invalid = report.link_citations(run["summary"], results)
 
-    st.divider()
-    st.subheader(f"📋 {run['topic']}")
-    st.caption(f"{run['created']} · {run.get('mode_label', '')} · {' · '.join(run['source_labels'])} · {run['recency_label']}")
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("수집", len(results))
-    c2.metric("분석", run["analyzed_count"])
-    c3.metric("본문", run.get("bodies_fetched", 0))
-    c4.metric("인용", len(cited))
-    dist = run.get("dist") or {}
-    if dist:
-        st.caption("시기 분포 — " + " · ".join(f"{BUCKET_LABELS[k]} {v}" for k, v in dist.items() if v))
+    meta = " · ".join(html.escape(x) for x in (
+        run["created"], run.get("mode_label", ""), ", ".join(run["source_labels"]), run["recency_label"]) if x)
+    chips = [("수집", len(results)), ("분석", run["analyzed_count"]), ("본문", run.get("bodies_fetched", 0)), ("인용", len(cited))]
+    chips += [(BUCKET_LABELS[k], v) for k, v in (run.get("dist") or {}).items() if v]
+    st.markdown(
+        f"""<div class="result-head">
+          <div class="label">RESULT</div>
+          <h2>{html.escape(run['topic'])}</h2>
+          <div class="meta">{meta}</div>
+          <div class="chips">{''.join(f'<span class="chip">{html.escape(name)}<b>{value}</b></span>' for name, value in chips)}</div>
+        </div>""",
+        unsafe_allow_html=True,
+    )
 
     if run["errors"]:
-        with st.expander(f"⚠️ 일부 검색 실패 {len(run['errors'])}건 — 나머지 결과로 분석했습니다"):
+        with st.expander(f"일부 검색 실패 {len(run['errors'])}건 — 나머지 결과로 분석했습니다", icon=":material/warning:"):
             for error in run["errors"]:
                 st.text(error)
     if run.get("chunk_failed"):
         st.warning(f"{run['chunk_failed']}개 묶음의 사실 추출이 실패해 일부 글이 분석에서 빠졌습니다.")
-    with st.expander("검색 상세"):
+    with st.expander("검색 상세", icon=":material/info:"):
         origin = "AI 생성" if plan.get("source") == "ai" else "기본 규칙"
         st.markdown(f"**검색어** ({origin}): {report.escape_md(' / '.join(run['queries']))}")
         st.markdown(f"**분류:** {report.escape_md(plan['category'])}")
@@ -445,48 +496,52 @@ def render_run(run: dict[str, Any], model: str, gemini_key: str) -> None:
         if run["removed_by_recency"]:
             st.caption(f"기간 필터로 {run['removed_by_recency']}개를 뺐습니다.")
 
-    st.markdown("#### 🤖 AI 분석")
-    st.caption(f"분석 모델: {run['model_version'] or run['model_id']}")
+    st.markdown('<div class="section-title">AI 분석</div>', unsafe_allow_html=True)
     if run["requested_model"] != gemini.AUTO_FREE_MODEL and run["model_id"] != run["requested_model"]:
         st.info(f"선택한 {run['requested_model']} 대신 {run['model_id']}로 분석했습니다.")
     if run["finish_reason"] == "MAX_TOKENS":
         st.warning("답변이 길이 제한에 걸려 끝부분이 잘렸습니다. 분석 글 수를 줄이거나 기간을 좁혀 다시 조사하세요.")
     elif run["finish_reason"] not in ("", "STOP"):
         st.warning(f"답변이 정상적으로 끝나지 않았습니다 (사유: {run['finish_reason']}).")
-    st.markdown(report.for_display(linked))
+    with st.container(border=True):
+        st.markdown(report.for_display(linked))
+        st.caption(f"분석 모델 {run['model_version'] or run['model_id']}")
     if invalid:
         st.warning(f"AI가 없는 출처 번호 {invalid}를 썼습니다. 그 문장은 근거가 확인되지 않은 것으로 보세요.")
     if cited:
-        with st.expander(f"📎 인용된 출처 {len(cited)}개"):
+        with st.expander(f"인용된 출처 {len(cited)}개", icon=":material/link:"):
             st.markdown(report.cited_sources_markdown(results, cited))
     if run.get("places"):
-        with st.expander(f"🗺️ 지도 정보 {len(run['places'])}곳"):
+        with st.expander(f"지도 정보 {len(run['places'])}곳", icon=":material/map:"):
             st.markdown(report.places_markdown(run["places"]))
     elif run.get("map_note"):
-        st.caption(f"🗺️ {run['map_note']}")
+        st.caption(f":material/map: {run['map_note']}")
     if run.get("extracts"):
-        with st.expander(f"🔎 1차 추출 자료 ({len(run['extracts'])}묶음)"):
+        with st.expander(f"1차 추출 자료 {len(run['extracts'])}묶음", icon=":material/fact_check:"):
             for i, text in enumerate(run["extracts"], start=1):
                 st.markdown(f"**묶음 {i}**")
                 st.markdown(report.for_display(report.link_citations(text, results)[0]))
 
     d1, d2, d3 = st.columns(3)
     safe_name = "".join(ch for ch in run["topic"] if ch.isalnum() or ch in " _-").strip()[:30] or "report"
-    d1.download_button("📄 보고서(.md)", report.to_markdown(run).encode("utf-8"), f"{safe_name}.md", "text/markdown", width="stretch")
-    d2.download_button("📊 엑셀용(.csv)", report.to_csv(run), f"{safe_name}.csv", "text/csv", width="stretch")
-    d3.download_button("🗂 원본(.json)", report.to_json(run), f"{safe_name}.json", "application/json", width="stretch")
+    d1.download_button("보고서", report.to_markdown(run).encode("utf-8"), f"{safe_name}.md", "text/markdown",
+                       icon=":material/description:", width="stretch")
+    d2.download_button("엑셀(CSV)", report.to_csv(run), f"{safe_name}.csv", "text/csv",
+                       icon=":material/table_chart:", width="stretch")
+    d3.download_button("원본 JSON", report.to_json(run), f"{safe_name}.json", "application/json",
+                       icon=":material/data_object:", width="stretch")
 
     render_sources(run)
     render_chat(run, model, gemini_key)
-    st.button("🗑 이 조사 기록 삭제", on_click=delete_run, args=(run["id"],))
+    st.button("이 조사 기록 삭제", icon=":material/delete:", type="tertiary", on_click=delete_run, args=(run["id"],))
 
 
 def render_sources(run: dict[str, Any]) -> None:
     results = run["results"]
     if not results:
         return
-    st.markdown("#### 📚 수집된 자료")
-    st.caption("📖 표시는 본문까지 읽은 글입니다. 나머지는 네이버 검색 API의 짧은 요약문만 사용했습니다.")
+    st.markdown('<div class="section-title">수집된 자료</div>', unsafe_allow_html=True)
+    st.caption("'본문' 표시는 원문까지 읽은 글입니다. 나머지는 네이버 검색 API의 짧은 요약문만 사용했습니다.")
     labels = sorted({item["source_label"] for item in results}, key=SOURCE_ORDER.index)
     chosen = st.pills("종류", labels, selection_mode="multi", default=labels, key=f"src_filter_{run['id']}")
     hide_ads = st.toggle("광고·협찬 의심 글 숨기기", key=f"hide_ads_{run['id']}")
@@ -508,7 +563,7 @@ def render_sources(run: dict[str, Any]) -> None:
 
 def render_chat(run: dict[str, Any], model: str, gemini_key: str) -> None:
     results = run["results"]
-    st.markdown("#### 💬 추가 질문")
+    st.markdown('<div class="section-title">추가 질문</div>', unsafe_allow_html=True)
     st.caption("새로 검색하지 않고, 위에서 모은 자료 안에서 답합니다. 자료에 없는 내용은 '일반 정보'로 구분해 답합니다.")
     for message in run["chat"]:
         with st.chat_message(message["role"]):
@@ -547,34 +602,42 @@ def render_chat(run: dict[str, Any], model: str, gemini_key: str) -> None:
 require_password()
 naver_id, naver_secret, gemini_key = sidebar()
 
-st.title("🔎 네이버 AI 조사기")
-st.caption("네이버 블로그 본문과 지도 정보를 모아 AI가 출처와 함께 정리합니다.")
+st.markdown(
+    """<div class="hero">
+      <div class="eyebrow">NAVER RESEARCH</div>
+      <h1>무엇이든 찾아서<br>근거와 함께 정리해 드려요</h1>
+      <p>네이버 블로그 본문과 지도 정보를 읽고, 출처를 달아 요약합니다.</p>
+    </div>""",
+    unsafe_allow_html=True,
+)
 
 mode = st.pills(
-    "목적", options=list(prompts.MODES), format_func=lambda key: prompts.MODES[key]["label"],
-    selection_mode="single", default=prompts.AUTO, key="mode",
+    "목적", options=list(prompts.MODES),
+    format_func=lambda key: f"{MODE_ICONS[key]} {prompts.MODES[key]['label']}",
+    selection_mode="single", default=prompts.AUTO, key="mode", label_visibility="collapsed",
 ) or prompts.AUTO
 
-with st.form("search_form", border=False):
+with st.form("search_form", border=True):
     topic = st.text_input(
-        "무엇을 조사할까요?",
+        "조사 주제",
         key="topic_input",
-        placeholder="예: 삼척 해변 맛집 / 히어로보드게임카페 석촌호수점 쿠폰",
+        placeholder="예: 삼척 해변 맛집",
+        label_visibility="collapsed",
     )
-    with st.expander("🗣️ 추가 요청사항 (선택)"):
-        request = st.text_area(
-            "추가 요청사항", key="request_input", height=80, label_visibility="collapsed",
-            placeholder="예: 이번 주말에 가는데, 주차 편하고 조용한 곳으로 2~3곳만 골라줘.",
-        )
-    start = st.form_submit_button("🔎 검색하고 AI로 정리하기", type="primary", width="stretch")
+    request = st.text_area(
+        "추가 요청 (선택)", key="request_input", height=68,
+        placeholder="추가 요청 (선택) — 예: 주차 편하고 조용한 곳으로 2~3곳만",
+        label_visibility="collapsed",
+    )
+    start = st.form_submit_button("조사 시작", icon=":material/search:", type="primary", width="stretch")
 
-with st.expander("⚙️ 상세 설정"):
+with st.expander("상세 설정", icon=":material/tune:"):
     sources = st.pills(
         "검색할 곳", options=list(naver.SOURCES), format_func=lambda key: naver.SOURCES[key]["label"],
         selection_mode="multi", default=["blog"], key="sources",
     )
     st.caption("카페·지식iN·뉴스는 NAVER API HUB의 Application에서 해당 API를 켜야 결과가 나옵니다. 웹문서·카페·지식iN은 날짜가 없습니다.")
-    use_body = st.toggle("블로그 본문까지 읽기 (정확도↑, 1~2분 소요)", value=True, key="use_body")
+    use_body = st.toggle("블로그 본문까지 읽기 (더 정확, 1~2분 소요)", value=True, key="use_body")
     use_local = st.toggle(
         "네이버 지도 정보 함께 보기", value=prompts.MODES[mode]["use_local"], key=f"use_local_{mode}",
     )

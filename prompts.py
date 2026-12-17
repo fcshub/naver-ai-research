@@ -15,7 +15,7 @@ from naver import AD_LABELS, format_date
 AUTO = "auto"
 MODES: dict[str, dict[str, Any]] = {
     AUTO: {
-        "label": "🤖 자동",
+        "label": "자동",
         "hint": "주제를 보고 알맞게 판단",
         "suffixes": None,  # rule-based category below
         "checklist": None,
@@ -23,7 +23,7 @@ MODES: dict[str, dict[str, Any]] = {
         "guide": "",
     },
     "food": {
-        "label": "🍽️ 맛집·핫플",
+        "label": "맛집·핫플",
         "hint": "맛집, 카페, 핫플",
         "suffixes": ("후기", "웨이팅", "가격", "메뉴", "주차"),
         "checklist": ["대표 메뉴·실제 가격", "웨이팅·예약", "주차·교통", "분위기·좌석", "불만족 포인트"],
@@ -35,7 +35,7 @@ MODES: dict[str, dict[str, Any]] = {
 가성비 / 분위기 / 웨이팅 없는 곳을 짧게.""",
     },
     "tech": {
-        "label": "💻 IT·기술",
+        "label": "IT·기술",
         "hint": "제품, 서비스, 기술 동향",
         "suffixes": ("후기", "단점", "문제", "비교", "설정"),
         "checklist": ["최신 동향", "실사용 장점", "단점·문제점", "호환성·설정", "적합한 조건"],
@@ -48,7 +48,7 @@ MODES: dict[str, dict[str, Any]] = {
 ### 적합한 경우 / 부적합한 경우""",
     },
     "travel": {
-        "label": "✈️ 여행·데이트",
+        "label": "여행·데이트",
         "hint": "여행지, 코스, 데이트",
         "suffixes": ("후기", "코스", "주차", "숙소", "입장료"),
         "checklist": ["입장료·비용", "운영시간·휴무", "주차·교통", "혼잡도·시기", "코스·동선"],
@@ -300,7 +300,7 @@ def build_summary_prompt(
 
 {_answer_layout(mode, plan['checklist'])}
 
-## 🗺️ 네이버 지도 정보
+## 네이버 지도 정보
 {format_places(places or [])}
 
 ## 검색 자료
@@ -320,10 +320,10 @@ def build_final_prompt(
 
 {_answer_layout(mode, plan['checklist'])}
 
-## 🗺️ 네이버 지도 정보
+## 네이버 지도 정보
 {format_places(places or [])}
 
-## 📝 1차 추출 자료 (대괄호 숫자는 원본 글 번호)
+## 1차 추출 자료 (대괄호 숫자는 원본 글 번호)
 {joined}
 
 ## 원본 글 목록 (번호 · 종류 · 날짜 · 제목)
@@ -359,7 +359,7 @@ def build_followup_prompt(
 ## 새 질문
 {question}
 
-## 🗺️ 지도 정보
+## 지도 정보
 {format_places(places or [])}
 
 {material}"""

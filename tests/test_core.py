@@ -137,9 +137,21 @@ def test_extract_body_and_ad_zone():
 def test_config_accepts_v9_secret_names(monkeypatch):
     import config
 
-    monkeypatch.setattr(config, "_read", lambda name: {"NAVER_CLIENT_ID": "old-id"}.get(name, ""))
+    monkeypatch.setattr(config, "_read", lambda name: {"NAVER_CLIENT_ID": "old-id"}.get(name, ""))  # no real env used
     assert config.get_setting("NAVER_API_KEY_ID") == "old-id"
     assert config.get_setting("NAVER_API_KEY", "dflt") == "dflt"
+
+
+def test_config_finds_keys_in_sections_and_any_case(monkeypatch):
+    import config
+
+    for name in ("NAVER_API_KEY_ID", "NAVER_CLIENT_ID", "GEMINI_API_KEY"):
+        monkeypatch.delenv(name, raising=False)  # ignore the developer's real .env values
+    fake = {"naver": {"NAVER_CLIENT_ID": "id1"}, "gemini_api_key": "g-key", "empty": ""}
+    monkeypatch.setattr(config, "_secrets", lambda: (lambda out: (config._flatten(fake, out), out)[1])({}))
+    assert config.get_setting("NAVER_API_KEY_ID") == "id1"
+    assert config.get_setting("GEMINI_API_KEY") == "g-key"
+    assert config.secret_names() == ["GEMINI_API_KEY", "NAVER_CLIENT_ID"]
 
 
 # ---- prompts
