@@ -33,9 +33,18 @@ export JAVA_HOME=~/devtools/jdk17 ANDROID_HOME=~/devtools/android-sdk PATH=$HOME
 # 결과: app/build/outputs/apk/release/app-release.apk  (약 30MB, arm64 폰용)
 ```
 
-- 릴리스 APK는 이 PC의 debug 키로 서명합니다. 같은 PC에서 빌드한 새 버전은 기존 앱 위에 덮어 설치됩니다. 다른 PC에서 빌드하면 서명이 달라서 기존 앱을 지우고 설치해야 합니다.
 - 에뮬레이터(x86_64)용 APK는 `./gradlew assembleDebug -PwithEmulatorAbi`로 만듭니다.
 - Windows에서는 Android Studio로 `android` 폴더를 열어 빌드할 수 있습니다. Chaquopy가 쓸 Python 3.13이 PATH에 있어야 합니다(`py -3.13`).
+
+## 서명 키 (다른 컴퓨터에서 빌드할 때)
+
+APK는 `android/keystore/naver-research.keystore`로 서명합니다. 처음 APK를 만든 PC의 debug 키를 복사해 둔 파일입니다.
+
+- 어느 컴퓨터에서 빌드하든 이 파일이 같아야 폰에서 **업데이트로 덮어 설치**됩니다. 그래야 앱에 저장한 네이버·Gemini 키와 조사 기록이 남습니다.
+- 서명이 다르면 폰이 설치를 거부합니다. 그때 앱을 지우고 설치하면 저장한 키도 함께 지워집니다.
+- 이 파일은 GitHub에 올리지 않습니다(`.gitignore`). 새 컴퓨터에는 USB나 개인 클라우드로 직접 복사해 같은 위치(`android/keystore/`)에 두세요.
+- 파일이 없으면 `assembleRelease`가 안내 메시지를 내고 멈춥니다. 다른 키로 잘못 빌드하는 일을 막기 위해서입니다.
+- 서명 확인: `apksigner verify --print-certs app-release.apk`의 SHA-256이 `bbfa80d7…6c8c14167712`이면 같은 키입니다.
 
 ## 폰에 설치
 

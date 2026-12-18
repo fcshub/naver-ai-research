@@ -14,3 +14,5 @@
 .cxx
 local.properties
 .kotlin
+# 앱 서명 키: GitHub에 올리지 않는다. 컴퓨터끼리 직접 복사 (android/README.md)
+/keystore/

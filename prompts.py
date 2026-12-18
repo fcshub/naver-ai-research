@@ -100,6 +100,23 @@ GENERAL = {
 MAX_QUERIES = 5
 MAX_CHECKLIST = 7
 
+# What the user wants back. "question": one specific thing (where is X, opening hours, how much,
+# how to get there) answered directly. "research": a broad look (recommendations, reviews, comparison)
+# answered with the full report layout.
+INTENT_QUESTION = "question"
+INTENT_RESEARCH = "research"
+QUESTION_WORDS = (
+    "어디", "위치", "주소", "몇 시", "몇시", "영업시간", "운영시간", "언제", "얼마", "전화번호",
+    "가는 법", "가는법", "가는 길", "가는길", "어떻게 가", "휴무",
+)
+QUESTION_CHECKLIST = ["질문에 대한 직접 답", "답을 뒷받침하는 정보"]
+
+
+def detect_intent(topic: str, request: str = "") -> str:
+    """Rule-based intent, used when the AI plan is off or fails."""
+    text = f"{topic} {request}"
+    return INTENT_QUESTION if any(word in text for word in QUESTION_WORDS) else INTENT_RESEARCH
+
 
 def detect_category(topic: str) -> dict[str, Any]:
     lowered = topic.lower()
@@ -150,13 +167,17 @@ def default_research_question(topic: str) -> str:
     )
 
 
-def fallback_plan(topic: str, mode: str = AUTO) -> dict[str, Any]:
+def fallback_plan(topic: str, mode: str = AUTO, request: str = "") -> dict[str, Any]:
     mode_info = MODES.get(mode, MODES[AUTO])
     category = detect_category(topic)
+    intent = detect_intent(topic, request)
+    checklist = QUESTION_CHECKLIST if intent == INTENT_QUESTION else (mode_info["checklist"] or category["checklist"])
     return {
         "category": mode_info["label"] if mode != AUTO else category["label"],
+        "intent": intent,
+        "subject": topic.strip(),
         "queries": suggest_search_queries(topic, mode),
-        "checklist": list(mode_info["checklist"] or category["checklist"]),
+        "checklist": list(checklist),
         "scope_note": "",
         "source": "rule",
     }
@@ -189,10 +210,18 @@ def build_plan_prompt(
 아래 키를 가진 JSON 객체 하나만 출력하라.
 - "searchable": 조사 주제면 true, 아니면 false
 - "reply": searchable이 false일 때 사용자에게 바로 줄 한국어 답변 (위 앱 설명과 모델 정보만 근거로, 2~4문장, 마지막에 조사 주제 입력 예시 하나). true면 빈 문자열.
+- "intent": 사용자가 원하는 답의 종류 (사용자 입력과 추가 요청을 함께 보고 판단).
+  "question" = 정해진 답이 있는 것 하나를 콕 집어 물음 (예: 어디 있어?, 몇 시까지 해?, 입장료 얼마?, 어떻게 가?, 주차 돼?).
+  "research" = 넓게 알아보기 (예: 추천, 후기, 비교, 정리, 장단점, 'OO 맛집'처럼 대상만 적은 입력).
+- "subject": 검색할 대상의 이름만 (예: '지금 올림픽파크텔은 어디있지?' → '올림픽파크텔'). 질문 어미·'지금' 같은 말은 뺀다.
 - "category": 주제 분류 (예: 쿠폰·할인, 가격·비용, 맛집·장소, 제품·사용기, IT·기술, 여행, 서비스, 일반)
-- "queries": 네이버 검색어 3~5개 배열. 첫 번째는 조사 주제 원문 그대로. 나머지는 실제 경험담을 찾기 좋게
-  동의어, 지점명·제품명의 다른 표기, '후기'·'조건'·'가격' 같은 표현을 섞는다. 각 2~7단어. 서로 겹치지 않게.
-- "checklist": 이 주제(와 추가 요청)에서 사용자가 확인하고 싶을 구체적 항목 4~7개 배열 (각 25자 이내).
+- "queries": 네이버 검색어 3~5개 배열. 서로 겹치지 않게, 각 2~7단어.
+  intent가 "research"면 첫 번째는 조사 주제 원문 그대로, 나머지는 실제 경험담을 찾기 좋게
+  동의어, 지점명·제품명의 다른 표기, '후기'·'조건'·'가격' 같은 표현을 섞는다.
+  intent가 "question"이면 첫 번째는 subject, 나머지는 물은 정보를 찾는 검색어로만 만든다
+  (예: 위치 질문 → 'OO 위치', 'OO 가는 법', 'OO 주차'). 질문과 관계없는 '후기'·'메뉴' 검색어는 넣지 않는다.
+- "checklist": 사용자가 확인하고 싶을 구체적 항목 배열 (각 25자 이내).
+  intent가 "research"면 4~7개. "question"이면 질문에 답하는 데 꼭 필요한 것만 1~3개 (예: 주소, 가까운 역·교통, 주차).
 - "scope_note": 주제에 특정 지점·장소·제품 모델·기간이 지정되어 있으면 그 범위를 한 문장으로, 아니면 빈 문자열."""
 
 
@@ -211,13 +240,20 @@ def parse_plan(text: str, topic: str) -> dict[str, Any] | None:
     raw_checklist = data.get("checklist")
     if not isinstance(raw_queries, list) or not isinstance(raw_checklist, list):
         return None
-    queries = _unique([topic.strip(), *[q for q in raw_queries if isinstance(q, str)]], MAX_QUERIES)
+    intent = INTENT_QUESTION if data.get("intent") == INTENT_QUESTION else INTENT_RESEARCH
+    raw_subject = data.get("subject")
+    subject = re.sub(r"\s+", " ", raw_subject).strip()[:40] if isinstance(raw_subject, str) else ""
+    # A question sentence is a poor search query: lead with the subject instead.
+    first = subject if intent == INTENT_QUESTION and subject else topic.strip()
+    queries = _unique([first, *[q for q in raw_queries if isinstance(q, str)]], MAX_QUERIES)
     checklist = _unique([c for c in raw_checklist if isinstance(c, str)], MAX_CHECKLIST)
     if len(queries) < 2 or not checklist:
         return None
     scope = data.get("scope_note")
     return {
         "searchable": True,
+        "intent": intent,
+        "subject": subject or topic.strip(),
         "category": str(data.get("category") or "일반").strip()[:20],
         "queries": queries,
         "checklist": checklist,
@@ -288,7 +324,20 @@ def build_extract_prompt(topic: str, checklist: list[str], chunk_text: str, inde
 {chunk_text}"""
 
 
-def _answer_layout(mode: str, checklist: list[str]) -> str:
+def _question_layout(checklist: list[str]) -> str:
+    items = "\n".join(f"  - {c}" for c in checklist)
+    return f"""## 답변 구성
+사용자는 정해진 답이 있는 것 하나를 물었다. 보고서를 쓰지 말고 질문에만 답한다.
+- 첫 문단: 질문에 대한 답을 1~2문장으로 바로 쓴다 (출처 번호 또는 '(지도)'). 제목을 달지 않는다.
+- 그 아래: 답에 직접 필요한 보충 정보만 글머리표 2~4개. 참고할 항목:
+{items}
+- 질문과 관계없는 평가·메뉴·가격·장단점·추천·후기 요약·확인 항목표·'한눈에 보는 결론' 같은 절은 쓰지 않는다.
+- 자료로 답을 확인할 수 없으면 첫 문장에서 그렇게 밝힌다. 자료끼리 다르거나 오래된 정보면 한 줄로만 짚는다."""
+
+
+def _answer_layout(mode: str, checklist: list[str], intent: str = INTENT_RESEARCH) -> str:
+    if intent == INTENT_QUESTION:
+        return _question_layout(checklist)
     items = "\n".join(f"  - {c}" for c in checklist)
     guide = MODES.get(mode, MODES[AUTO])["guide"] or """### 주제와 직접 관련된 사례
 ### 참고 사례
@@ -321,7 +370,7 @@ def build_summary_prompt(
     """Single-stage analysis over snippets (and bodies, if few)."""
     return f"""{_header(topic, question, plan, today, request)}
 
-{_answer_layout(mode, plan['checklist'])}
+{_answer_layout(mode, plan['checklist'], plan.get('intent', INTENT_RESEARCH))}
 
 ## 네이버 지도 정보
 {format_places(places or [])}
@@ -341,7 +390,7 @@ def build_final_prompt(
     return f"""{_header(topic, question, plan, today, request)}
 - 자료 {len(results)}건 (본문 확보 {with_body}건) · 시기 분포: 최근 3개월 {dist.get('recent', 0)} / 3개월~1년 {dist.get('mid', 0)} / 1년 이상 {dist.get('old', 0)} / 날짜 없음 {dist.get('undated', 0)}
 
-{_answer_layout(mode, plan['checklist'])}
+{_answer_layout(mode, plan['checklist'], plan.get('intent', INTENT_RESEARCH))}
 
 ## 네이버 지도 정보
 {format_places(places or [])}

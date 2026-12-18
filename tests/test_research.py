@@ -266,3 +266,51 @@ def test_bridge_reports_errors_as_json(bridge):
     keys = json.dumps({"naver_id": "", "naver_secret": "", "gemini_key": ""})
     out = json.loads(bridge.run_research(json.dumps({"topic": "x"}), keys, FakeListener()))
     assert out["type"] == "error" and "NAVER" in out["message"]
+
+
+def test_pointed_question_gets_direct_answer(monkeypatch):
+    """'어디있지?' must search the place name and ask for the answer only, not the full report."""
+    fake = FakeGemini(plan={
+        "searchable": True, "intent": "question", "subject": "올림픽파크텔", "category": "숙소",
+        "queries": ["올림픽파크텔 위치", "올림픽파크텔 가는 법"], "checklist": ["주소", "가까운 역"], "scope_note": "",
+    })
+    prompts_seen: list[str] = []
+    original_stream = fake.generate_stream
+
+    def stream(api_key, candidates, prompt, meta, **kw):
+        prompts_seen.append(prompt)
+        return original_stream(api_key, candidates, prompt, meta, **kw)
+
+    monkeypatch.setattr(gemini, "generate", fake.generate)
+    monkeypatch.setattr(gemini, "generate_stream", stream)
+    local_queries: list[str] = []
+
+    def search_local(query, *a, **k):
+        local_queries.append(query)
+        return [{"name": "올림픽파크텔", "category": "호텔", "address": "서울 송파구 올림픽로 448", "telephone": ""}]
+
+    topic = "지금 올림픽파크텔은 어디있지?"
+    outcome = research.run(research.Options(topic=topic, analyze_count=30), KEYS, Recorder(),
+                           fake_services(search_local=search_local))
+    run = outcome["run"]
+    assert run["queries"][0] == "올림픽파크텔"
+    assert local_queries == ["올림픽파크텔"]
+    assert run["research_question"] == topic
+    final = prompts_seen[-1]
+    assert "질문에만 답한다" in final
+    assert "### 확인 항목표" not in final and "### 한눈에 보는 결론" not in final
+    assert "장단점, 가격·이용 조건" not in final
+
+
+def test_broad_topic_keeps_report_layout(fake_gemini, monkeypatch):
+    prompts_seen: list[str] = []
+    original = fake_gemini.generate_stream
+
+    def stream(api_key, candidates, prompt, meta, **kw):
+        prompts_seen.append(prompt)
+        return original(api_key, candidates, prompt, meta, **kw)
+
+    monkeypatch.setattr(gemini, "generate_stream", stream)
+    research.run(research.Options(topic="삼척 맛집", analyze_count=30), KEYS, Recorder(), fake_services())
+    assert "### 확인 항목표" in prompts_seen[-1]
+    assert "### 한눈에 보는 결론" in prompts_seen[-1]

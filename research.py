@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import hashlib
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any, Callable
 
@@ -233,7 +233,7 @@ def run(options: Options, keys: Keys, reporter: Reporter | None = None, services
         candidates, max_tokens = model_candidates(options.model, keys.gemini_key, services)
 
         # 1) plan: queries + checklist
-        plan = prompts.fallback_plan(options.topic, options.mode)
+        plan = prompts.fallback_plan(options.topic, options.mode, options.request)
         if options.use_ai_plan:
             reporter.stage("AI가 검색어와 확인 항목을 만들고 있습니다...")
             try:
@@ -252,6 +252,9 @@ def run(options: Options, keys: Keys, reporter: Reporter | None = None, services
                     reporter.note("AI 검색 계획을 해석하지 못해 기본 검색어를 씁니다.", "warning")
             except gemini.GeminiError as exc:
                 reporter.note(f"AI 검색 계획 실패, 기본 검색어 사용: {short_error(exc)}", "warning")
+        if plan["intent"] == prompts.INTENT_QUESTION and options.question == prompts.default_research_question(options.topic):
+            # A pointed question ("where is X?"): ask for that answer, not the default full report.
+            options = replace(options, question=options.topic)
         _check_cancel(reporter)
         queries = options.custom_queries or plan["queries"]
         reporter.note("검색어: " + " / ".join(queries), "search")
@@ -266,7 +269,7 @@ def run(options: Options, keys: Keys, reporter: Reporter | None = None, services
         map_note = ""
         if options.use_local:
             try:
-                places = services.search_local(options.topic, keys.naver_id, keys.naver_secret, services.api_base)
+                places = services.search_local(plan.get("subject") or options.topic, keys.naver_id, keys.naver_secret, services.api_base)
                 if not places:
                     map_note = "지도 검색 결과가 없습니다."
             except naver.NaverAuthError:

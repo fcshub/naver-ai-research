@@ -278,3 +278,16 @@ def test_output_token_budget():
     available = [{"id": "a", "output_limit": 65536}, {"id": "b", "output_limit": 8192}]
     assert gemini.output_token_budget(available, ["a"]) == gemini.MAX_OUTPUT_TOKENS_CAP
     assert gemini.output_token_budget(available, ["a", "b"]) == 8192
+
+
+def test_question_intent_plan_and_fallback():
+    plan = prompts.parse_plan(
+        '{"intent":"question","subject":"올림픽파크텔","queries":["올림픽파크텔 위치"],"checklist":["주소"]}',
+        "지금 올림픽파크텔은 어디있지?",
+    )
+    assert plan["intent"] == "question" and plan["queries"][0] == "올림픽파크텔"
+    broad = prompts.parse_plan('{"queries":["x 후기"],"checklist":["가격"]}', "x")
+    assert broad["intent"] == "research" and broad["queries"][0] == "x"
+    assert prompts.fallback_plan("올림픽파크텔 어디야")["intent"] == "question"
+    assert prompts.fallback_plan("삼척 맛집")["intent"] == "research"
+    assert prompts.fallback_plan("올림픽파크텔", request="주소만 알려줘")["intent"] == "question"

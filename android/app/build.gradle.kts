@@ -15,6 +15,21 @@ val copySharedPython by tasks.registering(Sync::class) {
   into(sharedPythonDir)
 }
 
+// Every computer must sign with the same key, or the phone refuses the APK as an update and the app
+// (with the Naver/Gemini keys saved in it) has to be removed first. The key file is not in git:
+// copy android/keystore/naver-research.keystore between computers yourself (see android/README.md).
+val sharedKeystore = rootProject.file("keystore/naver-research.keystore")
+val checkSharedKeystore by tasks.registering {
+  val keystore = sharedKeystore
+  doLast {
+    if (!keystore.exists()) throw GradleException(
+      "서명 키 파일이 없습니다: ${keystore.path}\n" +
+        "기존 컴퓨터의 android/keystore/naver-research.keystore 를 같은 위치로 복사하세요. " +
+        "다른 키로 빌드하면 폰에서 업데이트 설치가 안 되고, 앱을 지우면 저장한 API 키도 지워집니다."
+    )
+  }
+}
+
 android {
   namespace = "io.github.fcshub.naverresearch"
   compileSdk = 36
@@ -31,11 +46,23 @@ android {
     }
   }
 
+  signingConfigs {
+    // A copy of the debug key the first APK was signed with, so phones keep updating in place.
+    create("shared") {
+      storeFile = sharedKeystore
+      storePassword = "android"
+      keyAlias = "androiddebugkey"
+      keyPassword = "android"
+    }
+  }
+
   buildTypes {
     release {
       isMinifyEnabled = false
-      // Personal sideloaded app: sign with this PC's debug key so updates install over each other.
-      signingConfig = signingConfigs.getByName("debug")
+      signingConfig = signingConfigs.getByName("shared")
+    }
+    debug {
+      if (sharedKeystore.exists()) signingConfig = signingConfigs.getByName("shared")
     }
   }
   compileOptions {
@@ -74,6 +101,7 @@ chaquopy {
 
 tasks.configureEach {
   if (name.startsWith("merge") && name.endsWith("PythonSources")) dependsOn(copySharedPython)
+  if (name == "preReleaseBuild") dependsOn(checkSharedKeystore)
 }
 
 kotlin {
