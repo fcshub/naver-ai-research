@@ -111,7 +111,10 @@ def _check(response: requests.Response, label: str) -> None:
             f"NAVER API HUB에서 '{label}' 검색 API 이용 신청이 되어 있는지 확인하세요."
         )
     if response.status_code == 429:
-        raise RuntimeError(f"{label} 검색 호출 한도 초과(429). 잠시 후 다시 시도하세요.")
+        raise RuntimeError(
+            f"{label} 검색 호출 한도 초과(429). 잠시 후 다시 시도하세요. "
+            "사용량은 네이버 클라우드 콘솔(console.ncloud.com) → NAVER API HUB → Usage Statistics에서 확인합니다."
+        )
     if response.status_code == 404:
         raise RuntimeError(f"{label} 검색 API를 찾을 수 없습니다(404). API HUB에서 이용 신청 여부를 확인하세요.")
     if response.status_code != 200:

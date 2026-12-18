@@ -37,6 +37,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -55,6 +56,7 @@ fun SettingsScreen(vm: MainViewModel) {
   var model by rememberSaveable { mutableStateOf(saved.model) }
   var freeModels by rememberSaveable { mutableStateOf(saved.freeModels) }
   var showKeys by rememberSaveable { mutableStateOf(false) }
+  val uriHandler = LocalUriHandler.current
   val edited = Settings(naverId.trim(), naverSecret.trim(), geminiKey.trim(), model, freeModels.trim())
   val save: () -> Unit = {
     vm.saveSettings(edited)
@@ -131,6 +133,19 @@ fun SettingsScreen(vm: MainViewModel) {
         placeholder = { Text("비우면 기본 순서") },
         supportingText = { Text("쉼표로 구분한 모델 ID. 웹 앱의 GEMINI_FREE_MODELS와 같습니다.") },
       )
+
+      val usageLinks = vm.meta?.usageLinks.orEmpty()
+      if (usageLinks.isNotEmpty()) {
+        SectionTitle("API 사용량 확인")
+        Caption("한도는 키 기준으로 Google·네이버가 셉니다. 웹과 폰 앱에서 쓴 양이 함께 보입니다.")
+        usageLinks.forEach { link ->
+          OutlinedButton(
+            onClick = { runCatching { uriHandler.openUri(link.url) } },
+            modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
+          ) { Text(link.label) }
+          Caption(link.hint, Modifier.padding(top = 4.dp))
+        }
+      }
 
       Spacer(Modifier.height(16.dp))
       Button(onClick = save, enabled = edited != saved, modifier = Modifier.fillMaxWidth().height(52.dp)) { Text("저장") }

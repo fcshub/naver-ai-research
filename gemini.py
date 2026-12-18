@@ -195,6 +195,7 @@ def _open(api_key: str, candidates: list[str], payload: dict[str, Any], stream: 
         "Gemini 모델로 응답을 받지 못했습니다.\n"
         f"시도한 모델: {', '.join(candidates)}\n" + "\n".join(failures[-8:]) +
         "\n\n503은 서버 혼잡, 429는 분당/일일 한도 초과일 수 있습니다. 잠시 후 다시 시도하세요."
+        "\n사용량·한도 확인: https://aistudio.google.com/rate-limit"
     )
 
 

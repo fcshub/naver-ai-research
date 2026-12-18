@@ -57,6 +57,7 @@ def options_meta() -> str:
         "sort_options": list(research.SORT_OPTIONS),
         "recency_options": list(research.RECENCY_OPTIONS),
         "auto_model": gemini.AUTO_FREE_MODEL,
+        "usage_links": research.USAGE_LINKS,
         "defaults": {
             "mode": prompts.AUTO, "sources": ["blog"], "display": 30, "analyze_count": 100,
             "sort_label": research.DEFAULT_SORT, "recency_label": research.DEFAULT_RECENCY,

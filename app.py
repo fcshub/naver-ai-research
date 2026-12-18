@@ -237,6 +237,12 @@ def sidebar() -> tuple[str, str, str]:
                 else:
                     st.caption("이 PC의 네트워크 주소를 찾지 못했습니다.")
 
+        with st.expander("API 사용량 확인", icon=":material/monitoring:"):
+            st.caption("한도는 키 기준으로 Google·네이버가 셉니다. 웹과 폰 앱에서 쓴 양이 함께 보입니다.")
+            for link in research.USAGE_LINKS:
+                st.link_button(link["label"], link["url"], width="stretch")
+                st.caption(link["hint"])
+
         with st.expander("최근 조사 기록", icon=":material/history:"):
             records = history.list_records()
             if not records:

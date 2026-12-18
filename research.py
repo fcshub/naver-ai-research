@@ -33,6 +33,22 @@ BUCKET_LABELS = {"recent": "최근 3개월", "mid": "3개월~1년", "old": "1년
 SOURCE_ORDER = [naver.SOURCES[k]["label"] for k in naver.SOURCES]
 RETRY_MESSAGE = "응답이 중간에 끊겨 다시 작성하고 있습니다..."
 
+# Where to see real usage. Limits are counted per key/project by Google and NAVER, so their
+# consoles are the only numbers that cover the web app and the Android app together.
+USAGE_LINKS = [
+    {
+        "label": "Gemini 사용량·한도 보기",
+        "url": "https://aistudio.google.com/rate-limit",
+        "hint": "Google AI Studio에서 모델별 사용량과 분당·일일 한도를 봅니다. 일일 한도는 미국 태평양 시간 자정(한국 오후 4~5시)에 초기화됩니다.",
+    },
+    {
+        "label": "네이버 사용량 보기",
+        "url": "https://console.ncloud.com",
+        "hint": "로그인 후 Menu → All Services → Application Services → NAVER API HUB → Usage Statistics. "
+                "Application 메뉴의 [한도 및 알림]에서 이용 한도와 임계치 알림(메일·문자)도 정할 수 있습니다.",
+    },
+]
+
 
 class ResearchError(RuntimeError):
     """A failure to show the user as is (bad key, nothing found, AI unavailable)."""

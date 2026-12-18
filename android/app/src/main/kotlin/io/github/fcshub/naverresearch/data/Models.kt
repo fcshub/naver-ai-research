@@ -12,6 +12,9 @@ data class ModeOption(val key: String, val label: String, val hint: String, val 
 data class SourceOption(val key: String, val label: String)
 
 /** Choices for the input screen; they come from Python so web and app offer the same ones. */
+/** A console page where the real per-key usage of Gemini or NAVER is shown (research.USAGE_LINKS). */
+data class UsageLink(val label: String, val url: String, val hint: String)
+
 data class OptionsMeta(
   val modes: List<ModeOption>,
   val sources: List<SourceOption>,
@@ -22,6 +25,7 @@ data class OptionsMeta(
   val autoModel: String,
   val defaultSort: String,
   val defaultRecency: String,
+  val usageLinks: List<UsageLink> = emptyList(),
 ) {
   companion object {
     fun parse(json: String): OptionsMeta {
@@ -37,6 +41,9 @@ data class OptionsMeta(
         sortOptions = o.getJSONArray("sort_options").strings(),
         recencyOptions = o.getJSONArray("recency_options").strings(),
         autoModel = o.getString("auto_model"),
+        usageLinks = o.optJSONArray("usage_links")?.objects {
+          UsageLink(it.getString("label"), it.getString("url"), it.getString("hint"))
+        } ?: emptyList(),
         defaultSort = defaults.getString("sort_label"),
         defaultRecency = defaults.getString("recency_label"),
       )

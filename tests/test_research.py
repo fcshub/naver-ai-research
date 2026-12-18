@@ -233,6 +233,9 @@ def test_bridge_meta_lists_options():
     assert [m["key"] for m in meta["modes"]][0] == "auto"
     assert any(s["key"] == "blog" for s in meta["sources"])
     assert meta["defaults"]["sort_label"] == research.DEFAULT_SORT
+    links = meta["usage_links"]
+    assert [link["url"] for link in links] == ["https://aistudio.google.com/rate-limit", "https://console.ncloud.com"]
+    assert all(link["label"] and link["hint"] for link in links)
 
 
 def test_bridge_run_view_followup_export_delete(bridge, tmp_path):
