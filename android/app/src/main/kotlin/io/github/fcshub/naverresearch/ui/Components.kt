@@ -172,5 +172,6 @@ fun noteIcon(name: String): String = when (name) {
   "warning" -> "⚠️"
   "inventory_2" -> "📦"
   "article" -> "📄"
+  "hourglass_top" -> "⏳"
   else -> "•"
 }

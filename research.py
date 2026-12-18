@@ -7,7 +7,10 @@ passes a Reporter that shows progress its own way.
 from __future__ import annotations
 
 import hashlib
-from concurrent.futures import ThreadPoolExecutor
+import math
+import threading
+import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any, Callable
@@ -22,7 +25,7 @@ import report
 
 MAX_SNIPPETS_FOR_AI = 150  # single-stage (no body reading)
 CHUNK_SIZE = 15            # stage-1 extraction batch (from v9)
-EXTRACT_WORKERS = 3        # parallel stage-1 calls; keeps free-tier RPM safe
+EXTRACT_WORKERS = 2        # parallel stage-1 calls; with token pacing keeps free-tier TPM/RPM safe
 DISPLAY_OPTIONS = [10, 20, 30, 50, 100]
 ANALYZE_OPTIONS = [30, 60, 100]
 RECENCY_OPTIONS = {"전체 기간": 0, "최근 1개월": 1, "최근 3개월": 3, "최근 6개월": 6, "최근 1년": 12, "최근 2년": 24}
@@ -169,20 +172,72 @@ def model_candidates(model: str, gemini_key: str, services: Services) -> tuple[l
     return candidates, gemini.output_token_budget(catalog, candidates)
 
 
+def daily_fallback(answer_models: list[str], used: str) -> dict[str, str] | None:
+    """When the preferred answer model's daily quota is used up and another model answered:
+    {"preferred", "used", "reset"} for a notice, else None."""
+    if not answer_models or not used or used == answer_models[0]:
+        return None
+    if not gemini.quota.is_exhausted(answer_models[0]):
+        return None
+    return {"preferred": answer_models[0], "used": used, "reset": gemini.reset_label(gemini.quota.reset_time())}
+
+
 def _check_cancel(reporter: Reporter) -> None:
     if reporter.cancelled():
         raise Cancelled()
 
 
+class Waits:
+    """gemini.Waiter that tells the user why the run pauses (rate limits) and stops on cancel.
+
+    Waits can happen in extraction worker threads; UIs such as Streamlit may only be updated from
+    the thread that started the run, so those messages are queued and shown by flush()."""
+
+    def __init__(self, reporter: Reporter):
+        self.reporter = reporter
+        self._main = threading.get_ident()
+        self._lock = threading.Lock()
+        self._pending: list[str] = []
+        self._last = ""
+
+    def __call__(self, seconds: float, reason: str) -> None:
+        text = f"{reason} {math.ceil(seconds)}초 기다렸다가 이어갑니다."
+        if threading.get_ident() == self._main:
+            self._note(text)
+        else:
+            with self._lock:
+                self._pending.append(text)
+        end = time.monotonic() + seconds
+        while (left := end - time.monotonic()) > 0:
+            if self.reporter.cancelled():
+                raise Cancelled()
+            time.sleep(min(1.0, left))
+
+    def flush(self) -> None:
+        with self._lock:
+            pending, self._pending = self._pending, []
+        for text in pending:
+            self._note(text)
+
+    def _note(self, text: str) -> None:
+        if text != self._last:
+            self._last = text
+            self.reporter.note(text, "hourglass_top")
+
+
 def write_answer(
-    gemini_key: str, candidates: list[str], prompt: str, system: str, max_tokens: int, reporter: Reporter
+    gemini_key: str, candidates: list[str], prompt: str, system: str, max_tokens: int, reporter: Reporter,
+    waits: Waits | None = None,
 ) -> tuple[str, dict[str, str]]:
     """Stream the answer through the reporter. If the stream dies half-way (server busy),
     the partial text is dropped and the answer is redone without streaming, other models first."""
+    waits = waits or Waits(reporter)
     meta: dict[str, str] = {}
     parts: list[str] = []
     try:
-        stream = gemini.generate_stream(gemini_key, candidates, prompt, meta, system=system, max_output_tokens=max_tokens)
+        stream = gemini.generate_stream(
+            gemini_key, candidates, prompt, meta, system=system, max_output_tokens=max_tokens, waiter=waits
+        )
         try:
             for chunk in stream:
                 _check_cancel(reporter)
@@ -194,7 +249,9 @@ def write_answer(
     except gemini.StreamInterrupted as exc:
         reporter.answer_reset(RETRY_MESSAGE)
         others = [c for c in candidates if c != exc.model_id]
-        result = gemini.generate(gemini_key, others + [exc.model_id], prompt, system=system, max_output_tokens=max_tokens)
+        result = gemini.generate(
+            gemini_key, others + [exc.model_id], prompt, system=system, max_output_tokens=max_tokens, waiter=waits
+        )
         return result.text, {
             "model_id": result.model_id, "model_version": result.model_version, "finish_reason": result.finish_reason,
         }
@@ -202,9 +259,11 @@ def write_answer(
 
 def extract_facts(
     gemini_key: str, candidates: list[str], topic: str, checklist: list[str], items: list[dict[str, Any]],
-    reporter: Reporter,
+    reporter: Reporter, waits: Waits | None = None,
 ) -> tuple[list[str], int]:
-    """Stage 1: fact extraction per batch of CHUNK_SIZE, a few batches in parallel."""
+    """Stage 1: fact extraction per batch of CHUNK_SIZE, a few batches in parallel.
+    gemini paces the batches under the per-minute token budget; waits are shown as notes."""
+    waits = waits or Waits(reporter)
     chunks = [items[i:i + CHUNK_SIZE] for i in range(0, len(items), CHUNK_SIZE)]
     total = len(chunks)
 
@@ -215,7 +274,9 @@ def extract_facts(
             topic, checklist, prompts.format_sources(chunks[index], offset=index * CHUNK_SIZE), index + 1, total
         )
         try:
-            return gemini.generate(gemini_key, candidates, prompt, system=prompts.BASE_RULES, max_output_tokens=8192).text
+            return gemini.generate(
+                gemini_key, candidates, prompt, system=prompts.BASE_RULES, max_output_tokens=8192, waiter=waits
+            ).text
         except (gemini.GeminiError, requests.RequestException):
             return None
 
@@ -223,12 +284,21 @@ def extract_facts(
     results: list[str | None] = [None] * total
     with ThreadPoolExecutor(max_workers=EXTRACT_WORKERS) as pool:
         futures = {pool.submit(work, i): i for i in range(total)}
-        for done, future in enumerate(futures, start=1):  # submission order: approximate but stable progress
-            results[futures[future]] = future.result()
-            reporter.progress(done / total, f"묶음 {done}/{total}")
-            if reporter.cancelled():
-                pool.shutdown(wait=False, cancel_futures=True)
-                raise Cancelled()
+        pending = set(futures)
+        done = 0
+        try:
+            while pending:
+                finished, pending = wait(pending, timeout=1.0, return_when=FIRST_COMPLETED)
+                waits.flush()
+                for future in finished:
+                    results[futures[future]] = future.result()
+                    done += 1
+                    reporter.progress(done / total, f"묶음 {done}/{total}")
+                if reporter.cancelled():
+                    raise Cancelled()
+        except Cancelled:
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
     extracts = [text for text in results if text]
     return extracts, total - len(extracts)
 
@@ -247,6 +317,9 @@ def run(options: Options, keys: Keys, reporter: Reporter | None = None, services
     today = now.date()
     try:
         candidates, max_tokens = model_candidates(options.model, keys.gemini_key, services)
+        light = gemini.light_order(candidates)
+        answer_models = gemini.answer_order(candidates, keep_first=options.model != gemini.AUTO_FREE_MODEL)
+        waits = Waits(reporter)
 
         # 1) plan: queries + checklist
         plan = prompts.fallback_plan(options.topic, options.mode, options.request)
@@ -254,9 +327,9 @@ def run(options: Options, keys: Keys, reporter: Reporter | None = None, services
             reporter.stage("AI가 검색어와 확인 항목을 만들고 있습니다...")
             try:
                 planned = gemini.generate(
-                    keys.gemini_key, candidates,
-                    prompts.build_plan_prompt(options.topic, today, options.mode, options.request, candidates[0]),
-                    json_mode=True, max_output_tokens=4096,
+                    keys.gemini_key, light,
+                    prompts.build_plan_prompt(options.topic, today, options.mode, options.request, answer_models[0]),
+                    json_mode=True, max_output_tokens=4096, waiter=waits,
                 )
                 parsed = prompts.parse_plan(planned.text, options.topic)
                 if parsed and not parsed["searchable"]:
@@ -322,7 +395,7 @@ def run(options: Options, keys: Keys, reporter: Reporter | None = None, services
             _check_cancel(reporter)
             reporter.stage("AI가 글에서 사실 정보를 뽑고 있습니다...")
             extracts, chunk_failed = extract_facts(
-                keys.gemini_key, candidates, options.topic, plan["checklist"], analyzed, reporter
+                keys.gemini_key, light, options.topic, plan["checklist"], analyzed, reporter, waits
             )
             if chunk_failed:
                 reporter.note(f"{chunk_failed}개 묶음 추출 실패 (해당 글은 분석에서 빠짐)", "warning")
@@ -339,7 +412,9 @@ def run(options: Options, keys: Keys, reporter: Reporter | None = None, services
             prompt = prompts.build_summary_prompt(
                 options.topic, options.question, plan, analyzed[:MAX_SNIPPETS_FOR_AI], today, **common
             )
-        summary, meta = write_answer(keys.gemini_key, candidates, prompt, prompts.BASE_RULES, max_tokens, reporter)
+        summary, meta = write_answer(
+            keys.gemini_key, answer_models, prompt, prompts.BASE_RULES, max_tokens, reporter, waits
+        )
     except (gemini.GeminiError, naver.NaverAuthError, requests.RequestException) as exc:
         raise ResearchError(str(exc)) from exc
     except RuntimeError as exc:
@@ -375,6 +450,7 @@ def run(options: Options, keys: Keys, reporter: Reporter | None = None, services
         "summary": summary,
         "requested_model": options.model,
         "model_id": meta.get("model_id", ""),
+        "daily_fallback": daily_fallback(answer_models, meta.get("model_id", "")),
         "model_version": meta.get("model_version", ""),
         "finish_reason": meta.get("finish_reason", ""),
         "chat": [],
@@ -398,11 +474,12 @@ def followup(
     results = run_record["results"]
     try:
         candidates, max_tokens = model_candidates(model, gemini_key, services)
+        answer_models = gemini.answer_order(candidates, keep_first=bool(model) and model != gemini.AUTO_FREE_MODEL)
         prompt = prompts.build_followup_prompt(
             run_record["topic"], results[: run_record["analyzed_count"]], run_record["summary"], run_record["chat"],
             question, datetime.now().date(), extracts=run_record.get("extracts"), places=run_record.get("places"),
         )
-        answer, _ = write_answer(gemini_key, candidates, prompt, prompts.FOLLOWUP_RULES, max_tokens, reporter)
+        answer, _ = write_answer(gemini_key, answer_models, prompt, prompts.FOLLOWUP_RULES, max_tokens, reporter)
     except (gemini.GeminiError, requests.RequestException) as exc:
         raise ResearchError(str(exc)) from exc
     run_record["chat"] += [{"role": "user", "content": question}, {"role": "assistant", "content": str(answer)}]
@@ -416,7 +493,13 @@ def answer_notices(run_record: dict[str, Any]) -> list[dict[str, str]]:
     if run_record.get("chunk_failed"):
         notices.append({"level": "warning", "text": f"{run_record['chunk_failed']}개 묶음의 사실 추출이 실패해 일부 글이 분석에서 빠졌습니다."})
     requested, used = run_record.get("requested_model", ""), run_record.get("model_id", "")
-    if requested and requested != gemini.AUTO_FREE_MODEL and used and used != requested:
+    fallback = run_record.get("daily_fallback")
+    if fallback:
+        notices.append({"level": "info", "text": (
+            f"오늘 {fallback['preferred']}의 하루 한도를 다 써서 {fallback['used']}로 답했습니다. "
+            f"한도는 한국 시간 {fallback['reset']}에 초기화됩니다."
+        )})
+    elif requested and requested != gemini.AUTO_FREE_MODEL and used and used != requested:
         notices.append({"level": "info", "text": f"선택한 {requested} 대신 {used}로 분석했습니다."})
     finish = run_record.get("finish_reason", "")
     if finish == "MAX_TOKENS":

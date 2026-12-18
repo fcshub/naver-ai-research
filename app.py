@@ -542,14 +542,26 @@ with st.expander("상세 설정", icon=":material/tune:"):
     if model != gemini.AUTO_FREE_MODEL:
         st.caption("직접 고른 모델은 무료 한도가 작거나 유료일 수 있습니다. Google AI Studio의 Rate limits를 확인하세요.")
 
-# Show which Gemini model will actually be tried first.
+# Show which Gemini models will actually be tried first: answer, and planning/extraction.
 try:
-    first_model = gemini.build_candidates(model, catalog, gemini.free_model_priority(get_setting("GEMINI_FREE_MODELS")))[0]
+    candidates = gemini.build_candidates(model, catalog, gemini.free_model_priority(get_setting("GEMINI_FREE_MODELS")))
 except gemini.GeminiError:
-    first_model = ""
-if first_model:
-    st.sidebar.caption(f":material/smart_toy: AI 모델: Google Gemini · `{first_model}`"
-                       + (" (자동 선택)" if model == gemini.AUTO_FREE_MODEL else ""))
+    candidates = []
+if candidates:
+    usable = [m for m in candidates if not gemini.quota.is_exhausted(m)] or candidates
+    answer_model = gemini.answer_order(usable, keep_first=model != gemini.AUTO_FREE_MODEL)[0]
+    light_model = gemini.light_order(usable)[0]
+    st.sidebar.caption(
+        f":material/smart_toy: AI 모델: Google Gemini · 답변 `{answer_model}`"
+        + (f" · 자료 정리 `{light_model}`" if light_model != answer_model else "")
+        + (" (자동 선택)" if model == gemini.AUTO_FREE_MODEL else "")
+    )
+    used_up = [m for m in candidates if gemini.quota.is_exhausted(m)]
+    if used_up:
+        st.sidebar.caption(
+            f":material/hourglass_top: 오늘 하루 한도를 다 쓴 모델: {', '.join(used_up)} "
+            f"(한국 시간 {gemini.reset_label(gemini.quota.reset_time())} 초기화)"
+        )
 
 if start:
     st.session_state.pop("direct_reply", None)

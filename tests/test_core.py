@@ -261,7 +261,7 @@ def test_stream_falls_back_when_first_chunk_is_error(monkeypatch):
     ok = 'data: {"candidates": [{"content": {"parts": [{"text": "안녕"}]}, "finishReason": "STOP"}]}'
     calls = []
 
-    def fake_open(api_key, remaining, payload, stream):
+    def fake_open(api_key, remaining, payload, stream, waiter=None):
         calls.append(remaining[0])
         return (FakeStream([busy]) if remaining[0] == "gemini-a" else FakeStream([ok])), remaining[0]
 

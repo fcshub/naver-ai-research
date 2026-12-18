@@ -2,11 +2,15 @@
 from __future__ import annotations
 
 import json
+import math
 import random
 import re
+import threading
 import time
-from collections.abc import Iterator
+from collections import deque
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import requests
@@ -17,6 +21,19 @@ AUTO_FREE_MODEL = "auto-free"
 RETRIABLE_CODES = {408, 429, 500, 502, 503, 504}
 MAX_RETRIES_PER_MODEL = 3
 MAX_OUTPUT_TOKENS_CAP = 16384
+
+# Free-tier limits are per model per project: requests per minute, input tokens per minute and
+# requests per day. TPM is 250K for the free text models, so stay a little under it and wait
+# instead of bursting into 429s (which made whole extraction batches fail).
+TOKENS_PER_MINUTE_BUDGET = 200_000
+CHARS_PER_TOKEN = 1.5      # rough and on the safe side for Korean text
+MAX_MINUTE_WAITS = 3       # per model per call, then try the next model
+MAX_WAIT_SECONDS = 65
+DEFAULT_RETRY_SECONDS = 20
+
+# (seconds, reason) -> None. Called before sleeping so the UI can say why it is waiting; it does
+# the sleeping itself (and may raise to cancel).
+Waiter = Callable[[float, str], None]
 
 # Fallback order when GEMINI_FREE_MODELS is not set in .env / secrets.
 # Edit the setting instead of this list when Google changes its free tier.
@@ -51,6 +68,117 @@ class GenerationResult:
     model_id: str
     model_version: str
     finish_reason: str
+
+
+def _sleep_waiter(seconds: float, reason: str) -> None:
+    time.sleep(seconds)
+
+
+def estimate_tokens(*texts: str | None) -> int:
+    return math.ceil(sum(len(t or "") for t in texts) / CHARS_PER_TOKEN)
+
+
+# ---------------------------------------------------------------- daily reset (Pacific time)
+def _pacific_offset(now_utc: datetime) -> timedelta:
+    """UTC offset of US Pacific time: daylight time from the 2nd Sunday of March to the 1st Sunday of November."""
+    year = now_utc.year
+
+    def nth_sunday(month: int, n: int) -> int:
+        first = datetime(year, month, 1).weekday()  # Monday = 0
+        return 1 + (6 - first) % 7 + 7 * (n - 1)
+
+    dst_start = datetime(year, 3, nth_sunday(3, 2), 10, tzinfo=timezone.utc)  # 02:00 PST
+    dst_end = datetime(year, 11, nth_sunday(11, 1), 9, tzinfo=timezone.utc)   # 02:00 PDT
+    return timedelta(hours=-7 if dst_start <= now_utc < dst_end else -8)
+
+
+def next_daily_reset(now: float | None = None) -> float:
+    """Epoch seconds of the next midnight in US Pacific time, when daily (RPD) quotas reset."""
+    now_utc = datetime.fromtimestamp(time.time() if now is None else now, tz=timezone.utc)
+    local = now_utc + _pacific_offset(now_utc)
+    midnight_local = datetime(local.year, local.month, local.day, tzinfo=timezone.utc) + timedelta(days=1)
+    guess = midnight_local - _pacific_offset(now_utc)
+    return (midnight_local - _pacific_offset(guess)).timestamp()
+
+
+def reset_label(reset_at: float) -> str:
+    """'오후 5시' style label of a reset time in Korea (UTC+9)."""
+    kst = datetime.fromtimestamp(reset_at, tz=timezone(timedelta(hours=9)))
+    hour = kst.hour % 12 or 12
+    return f"{'오전' if kst.hour < 12 else '오후'} {hour}시" + (f" {kst.minute}분" if kst.minute else "")
+
+
+class QuotaTracker:
+    """Shared across calls in this process: models whose daily quota is used up (skipped until the
+    reset) and the input tokens sent per model in the last minute (paced under the TPM budget)."""
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic, wall: Callable[[], float] = time.time):
+        self._clock = clock
+        self._wall = wall
+        self._lock = threading.Lock()
+        self._exhausted: dict[str, float] = {}
+        self._sent: dict[str, deque[tuple[float, int]]] = {}
+
+    def mark_exhausted(self, model_id: str) -> None:
+        with self._lock:
+            self._exhausted[model_id] = next_daily_reset(self._wall())
+
+    def is_exhausted(self, model_id: str) -> bool:
+        with self._lock:
+            until = self._exhausted.get(model_id)
+            if until is not None and self._wall() >= until:
+                del self._exhausted[model_id]
+                until = None
+            return until is not None
+
+    def exhausted_models(self) -> list[str]:
+        return [m for m in list(self._exhausted) if self.is_exhausted(m)]
+
+    def reset_time(self) -> float:
+        return next_daily_reset(self._wall())
+
+    def reserve(self, model_id: str, tokens: int, waiter: Waiter, budget: int | None = None) -> None:
+        """Wait until sending `tokens` more to this model keeps the last minute under budget, then record it."""
+        budget = budget or TOKENS_PER_MINUTE_BUDGET
+        while True:
+            with self._lock:
+                now = self._clock()
+                sent = self._sent.setdefault(model_id, deque())
+                while sent and now - sent[0][0] >= 60:
+                    sent.popleft()
+                used = sum(n for _, n in sent)
+                if not sent or used + tokens <= budget:
+                    sent.append((now, tokens))
+                    return
+                # wait until enough of the oldest sends leave the one-minute window
+                freed, wait = 0, 0.0
+                for at, n in sent:
+                    freed += n
+                    wait = 60 - (now - at)
+                    if used - freed + tokens <= budget:
+                        break
+            waiter(max(1.0, wait), f"{model_id} 분당 토큰 한도에 가까워")
+
+    def clear(self) -> None:
+        with self._lock:
+            self._exhausted.clear()
+            self._sent.clear()
+
+
+quota = QuotaTracker()
+
+
+def answer_order(candidates: list[str], keep_first: bool = False) -> list[str]:
+    """For the final answer: stronger (non-lite) models first; lite models stay as the fallback.
+    keep_first: the user chose candidates[0] explicitly, so it stays first."""
+    head, rest = (candidates[:1], candidates[1:]) if keep_first else ([], candidates)
+    return [*head, *[m for m in rest if "lite" not in m], *[m for m in rest if "lite" in m]]
+
+
+def light_order(candidates: list[str]) -> list[str]:
+    """For planning and fact extraction (most of the calls): lite models first, they have far
+    larger daily limits; the rest stay as the fallback."""
+    return [*[m for m in candidates if "lite" in m], *[m for m in candidates if "lite" not in m]]
 
 
 def free_model_priority(setting: str) -> list[str]:
@@ -131,6 +259,41 @@ def output_token_budget(available: list[dict[str, Any]], candidates: list[str]) 
     return min([MAX_OUTPUT_TOKENS_CAP, *known]) if known else 8192
 
 
+def _quota_kind(response: requests.Response) -> tuple[str, float | None]:
+    """For a 429: ("day" | "minute", seconds Google asks to wait or None)."""
+    try:
+        error = response.json().get("error", {})
+    except (ValueError, AttributeError):
+        return "minute", None
+    kind, delay = "minute", None
+    for detail in error.get("details") or []:
+        if not isinstance(detail, dict):
+            continue
+        for violation in detail.get("violations") or []:
+            if "PerDay" in str(violation.get("quotaId", "")):
+                kind = "day"
+        retry = detail.get("retryDelay")
+        if isinstance(retry, str) and retry.endswith("s"):
+            try:
+                delay = float(retry[:-1])
+            except ValueError:
+                pass
+    if delay is None:
+        match = re.search(r"retry in ([\d.]+)s", str(error.get("message", "")))
+        delay = float(match.group(1)) if match else None
+    return kind, delay
+
+
+def _all_exhausted_message(candidates: list[str]) -> str:
+    return (
+        "오늘 쓸 수 있는 Gemini 모델의 하루 한도를 모두 썼습니다.\n"
+        f"다 쓴 모델: {', '.join(candidates)}\n"
+        f"하루 한도는 한국 시간 {reset_label(quota.reset_time())}에 초기화됩니다. "
+        "더 쓰려면 설정의 자동 선택 순서(GEMINI_FREE_MODELS)에 다른 모델을 추가하세요.\n"
+        "사용량·한도 확인: https://aistudio.google.com/rate-limit"
+    )
+
+
 def _api_error_message(response: requests.Response) -> str:
     try:
         error = response.json().get("error", {})
@@ -157,18 +320,32 @@ def _backoff(attempt: int) -> None:
     time.sleep(min(2 ** (attempt - 1), 8) + random.uniform(0, 0.4))
 
 
-def _open(api_key: str, candidates: list[str], payload: dict[str, Any], stream: bool) -> tuple[requests.Response, str]:
-    """POST to the first candidate that answers 200, with bounded retries per model."""
+def _open(
+    api_key: str, candidates: list[str], payload: dict[str, Any], stream: bool, waiter: Waiter | None = None,
+) -> tuple[requests.Response, str]:
+    """POST to the first candidate that answers 200.
+
+    Models whose daily quota is used up are skipped. A per-minute 429 waits as long as Google asks
+    and retries the same model; a daily 429 marks the model used up until the reset and moves on.
+    Input tokens are paced per model so a burst of calls stays under the per-minute budget."""
+    waiter = waiter or _sleep_waiter
     headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
+    tokens = estimate_tokens(json.dumps(payload, ensure_ascii=False))
     failures: list[str] = []
     for candidate in candidates:
+        if quota.is_exhausted(candidate):
+            failures.append(f"{candidate}: 오늘 하루 한도 소진")
+            continue
         method = "streamGenerateContent?alt=sse" if stream else "generateContent"
         url = f"{API_BASE}/models/{candidate}:{method}"
-        for attempt in range(1, MAX_RETRIES_PER_MODEL + 1):
+        attempt = minute_waits = 0
+        while True:
+            quota.reserve(candidate, tokens, waiter)
             try:
                 response = requests.post(url, headers=headers, json=payload, timeout=(20, 180), stream=stream)
             except requests.RequestException as exc:
                 failures.append(f"{candidate}: 네트워크 오류 - {exc}")
+                attempt += 1
                 if attempt < MAX_RETRIES_PER_MODEL:
                     _backoff(attempt)
                     continue
@@ -176,9 +353,20 @@ def _open(api_key: str, candidates: list[str], payload: dict[str, Any], stream: 
             if response.status_code == 200:
                 return response, candidate
             detail = _api_error_message(response)
+            kind, delay = _quota_kind(response) if response.status_code == 429 else ("", None)
             response.close()
             failures.append(f"{candidate}: HTTP {response.status_code} - {detail}")
+            if response.status_code == 429:
+                if kind == "day":
+                    quota.mark_exhausted(candidate)
+                    break  # next model; this one is skipped until the daily reset
+                minute_waits += 1
+                if minute_waits <= MAX_MINUTE_WAITS:
+                    waiter(min(MAX_WAIT_SECONDS, delay or DEFAULT_RETRY_SECONDS), f"{candidate} 분당 한도에 걸려")
+                    continue
+                break
             if response.status_code in RETRIABLE_CODES:
+                attempt += 1
                 if attempt < MAX_RETRIES_PER_MODEL:
                     _backoff(attempt)
                     continue
@@ -191,6 +379,8 @@ def _open(api_key: str, candidates: list[str], payload: dict[str, Any], stream: 
                     "API 키, 프로젝트 권한, 모델 접근 권한을 확인하세요."
                 )
             break
+    if candidates and all(quota.is_exhausted(c) for c in candidates):
+        raise GeminiError(_all_exhausted_message(candidates))
     raise GeminiError(
         "Gemini 모델로 응답을 받지 못했습니다.\n"
         f"시도한 모델: {', '.join(candidates)}\n" + "\n".join(failures[-8:]) +
@@ -226,8 +416,11 @@ def generate(
     system: str | None = None,
     json_mode: bool = False,
     max_output_tokens: int = 8192,
+    waiter: Waiter | None = None,
 ) -> GenerationResult:
-    response, model_id = _open(api_key, candidates, _payload(prompt, system, json_mode, max_output_tokens), stream=False)
+    response, model_id = _open(
+        api_key, candidates, _payload(prompt, system, json_mode, max_output_tokens), stream=False, waiter=waiter
+    )
     text, finish, version = parse_chunk(response.json())
     if not text.strip():
         raise GeminiError(f"{model_id}: 빈 응답 (finishReason={finish or '없음'})")
@@ -242,6 +435,7 @@ def generate_stream(
     *,
     system: str | None = None,
     max_output_tokens: int = 8192,
+    waiter: Waiter | None = None,
 ) -> Iterator[str]:
     """Yield text as it arrives. `meta` receives model_id, model_version, finish_reason.
 
@@ -254,7 +448,7 @@ def generate_stream(
     early_failures: dict[str, int] = {}
     messages: list[str] = []
     while remaining:
-        response, model_id = _open(api_key, remaining, payload, stream=True)
+        response, model_id = _open(api_key, remaining, payload, stream=True, waiter=waiter)
         meta.update(model_id=model_id, model_version=model_id, finish_reason="")
         response.encoding = "utf-8"
         produced = False

@@ -52,12 +52,12 @@ class FakeGemini:
         self.answer = answer
         self.calls: list[str] = []
 
-    def generate(self, api_key, candidates, prompt, *, system=None, json_mode=False, max_output_tokens=8192):
+    def generate(self, api_key, candidates, prompt, *, system=None, json_mode=False, max_output_tokens=8192, waiter=None):
         self.calls.append("plan" if json_mode else "extract")
         text = json.dumps(self.plan, ensure_ascii=False) if json_mode else "- 사실 [1]"
         return gemini.GenerationResult(text, candidates[0], candidates[0], "STOP")
 
-    def generate_stream(self, api_key, candidates, prompt, meta, *, system=None, max_output_tokens=8192):
+    def generate_stream(self, api_key, candidates, prompt, meta, *, system=None, max_output_tokens=8192, waiter=None):
         self.calls.append("stream")
         meta.update(model_id=candidates[0], model_version=candidates[0], finish_reason="STOP")
         for word in self.answer.split(" "):
@@ -163,7 +163,7 @@ def test_gemini_error_becomes_research_error(monkeypatch):
 
 
 def test_stream_interrupted_redoes_answer(monkeypatch, fake_gemini):
-    def broken_stream(api_key, candidates, prompt, meta, *, system=None, max_output_tokens=8192):
+    def broken_stream(api_key, candidates, prompt, meta, *, system=None, max_output_tokens=8192, waiter=None):
         meta.update(model_id=candidates[0])
         yield "반쯤 "
         raise gemini.StreamInterrupted("끊김", candidates[0])
