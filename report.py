@@ -52,14 +52,20 @@ def for_display(markdown_text: str) -> str:
     return re.sub(r"(?<!\\)\$", r"\\$", text)
 
 
-def source_line(number: int, item: dict[str, Any]) -> str:
+def source_meta(item: dict[str, Any]) -> list[str]:
+    """Kind, author, date, '본문' (full text read) and ad label of one source."""
     parts = [item["source_label"], item["author"], format_date(item["date"])]
     if item.get("body"):
         parts.append("본문")
     flag = AD_LABELS.get(item["ad_flag"])
     if flag:
-        parts.append(f"**{flag}**" if item["ad_flag"] == "sponsored" else flag)
-    meta = " · ".join(escape_md(p) for p in parts if p)
+        parts.append(flag)
+    return [p for p in parts if p]
+
+
+def source_line(number: int, item: dict[str, Any]) -> str:
+    sponsored = AD_LABELS.get("sponsored")
+    meta = " · ".join(f"**{escape_md(p)}**" if p == sponsored else escape_md(p) for p in source_meta(item))
     return f"- **[{number}]** [{escape_md(item['title']) or '제목 없음'}]({_safe_url(item['url'])}) · {meta}"
 
 

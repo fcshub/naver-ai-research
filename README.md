@@ -1,7 +1,11 @@
 # 네이버 AI 조사기
 
-주제를 입력하면 네이버 블로그(선택 시 카페·지식iN·뉴스)와 지도 정보를 모으고, Google Gemini가 출처를 달아 정리하는 Streamlit 웹 앱입니다.
-휴대폰 브라우저에서도 쓸 수 있습니다. → [README_MOBILE_CLOUD.md](README_MOBILE_CLOUD.md)
+주제를 입력하면 네이버 블로그(선택 시 카페·지식iN·뉴스)와 지도 정보를 모으고, Google Gemini가 출처를 달아 정리합니다.
+
+- **웹 앱 (Streamlit):** PC 브라우저, Streamlit Cloud. 휴대폰 브라우저로 접속하는 방법은 [README_MOBILE_CLOUD.md](README_MOBILE_CLOUD.md)를 보세요.
+- **안드로이드 앱 (APK):** 같은 Python 조사 코드를 폰 안에서 실행합니다. 서버가 필요 없습니다. → [android/README.md](android/README.md)
+
+조사 흐름은 `research.py` 하나에 있고, 웹과 앱이 함께 씁니다. 로직이나 프롬프트를 고치면 양쪽에 같이 반영됩니다(앱은 다시 빌드해야 반영).
 
 ## 동작 순서
 
@@ -20,7 +24,8 @@
 - 광고·협찬 의심 표시, 기간 필터
 - 검색이 일부 실패해도 계속 진행합니다. Gemini가 혼잡하면 다른 모델로 넘어가고, 답변이 잘리면 경고합니다.
 - 조사 기록(사이드바), 보고서(.md)·CSV·JSON 내려받기
-- 비밀번호 잠금(`APP_PASSWORD`), 휴대폰 화면 최적화, 같은 Wi-Fi에서 QR 접속
+- 비밀번호 잠금(`APP_PASSWORD`), 휴대폰 화면 최적화(한국어 낱말 단위 줄바꿈), 같은 Wi-Fi에서 QR 접속
+- 안드로이드 앱: 키는 폰에 암호화 저장, 보고서·CSV·JSON은 공유 메뉴로 내보내기
 
 ## 설정
 
@@ -57,7 +62,8 @@ API를 호출하지 않는 테스트입니다.
 
 | 파일 | 역할 |
 |---|---|
-| `app.py` | 화면과 전체 흐름 |
+| `app.py` | 웹 화면 (Streamlit) |
+| `research.py` | 조사 흐름 전체(계획→검색→본문→추출→정리, 추가 질문). 웹·앱 공통 |
 | `naver.py` | 네이버 검색·지도·중복 제거·기간별 선택 |
 | `crawler.py` | 블로그 본문 읽기 |
 | `gemini.py` | Gemini 호출(모델 선택, 재시도, 실시간 출력) |
@@ -65,6 +71,7 @@ API를 호출하지 않는 테스트입니다.
 | `report.py` | 출처 링크, 보고서·CSV 만들기 |
 | `history.py` | 조사 기록 |
 | `config.py` | 설정 읽기 |
+| `android/` | 안드로이드 앱(Kotlin 화면 + Chaquopy로 위 Python 실행) |
 
 ## 참고
 

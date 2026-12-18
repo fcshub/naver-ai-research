@@ -2,7 +2,8 @@
 
 Pipeline: AI plan → Naver search (+ map) → date-balanced sampling → blog body
 reading → per-chunk fact extraction → streamed final analysis with linked sources.
-Logic lives in naver.py / crawler.py / gemini.py / prompts.py / report.py / history.py.
+The pipeline itself is research.py, shared with the Android app (android/);
+logic lives in research.py / naver.py / crawler.py / gemini.py / prompts.py / report.py / history.py.
 """
 from __future__ import annotations
 
@@ -14,30 +15,22 @@ import ipaddress
 import os
 import socket
 import time
-from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
 from typing import Any
 
 import requests
 import streamlit as st
 
 import config
-import crawler
 import gemini
 import history
 import naver
 import prompts
 import report
+import research
 from config import get_setting
+from research import RECENCY_OPTIONS, SORT_OPTIONS, SOURCE_ORDER
 
-MAX_SNIPPETS_FOR_AI = 150  # single-stage (no body reading)
-CHUNK_SIZE = 15            # stage-1 extraction batch (from v9)
-EXTRACT_WORKERS = 3        # parallel stage-1 calls; keeps free-tier RPM safe
 PAGE_SIZE = 30
-RECENCY_OPTIONS = {"전체 기간": 0, "최근 1개월": 1, "최근 3개월": 3, "최근 6개월": 6, "최근 1년": 12, "최근 2년": 24}
-SORT_OPTIONS = {"정확도+최신 혼합 (권장)": ["sim", "date"], "정확도순": ["sim"], "최신순": ["date"]}
-SOURCE_ORDER = [naver.SOURCES[k]["label"] for k in naver.SOURCES]
-BUCKET_LABELS = {"recent": "최근 3개월", "mid": "3개월~1년", "old": "1년 이상", "undated": "날짜 없음"}
 
 MODE_ICONS = {
     prompts.AUTO: ":material/auto_awesome:", "food": ":material/restaurant:",
@@ -58,13 +51,20 @@ st.markdown(
                    'Apple SD Gothic Neo', 'Malgun Gothic', sans-serif !important;
     }
     .stApp {letter-spacing: -0.01em;}
-    header[data-testid="stHeader"] {background: transparent;}
+    /* Korean: break lines between words, not inside them; still wrap long URLs. */
+    .stApp p, .stApp li, .stApp label, .stApp td, .stApp th, .stApp h1, .stApp h2, .stApp h3, .stApp h4,
+    .stApp summary, .stApp .stCaption, .stApp [data-testid="stMarkdownContainer"], .stApp button,
+    .hero, .result-head, .chip {word-break: keep-all; overflow-wrap: anywhere;}
+    /* Solid header so the toolbar never sits on top of scrolled text. */
+    header[data-testid="stHeader"] {background: rgba(250, 250, 248, 0.94); backdrop-filter: blur(6px);
+                                    border-bottom: 1px solid #E3E5DF;}
     div[data-testid="stDecoration"] {display: none;}
-    .block-container {max-width: 820px; padding-top: 2.2rem; padding-bottom: 6rem;}
+    .block-container {max-width: 820px; padding-top: 4rem; padding-bottom: 6rem;}
     .stMarkdown table {display: block; overflow-x: auto; font-size: 0.92rem;}
     .stMarkdown h3 {font-size: 1.12rem; font-weight: 700; margin-top: 1.4rem;}
     .stMarkdown h4 {font-size: 1.02rem; font-weight: 700;}
     input, textarea {font-size: 16px !important;}  /* iPhone: no auto-zoom on focus */
+    textarea {word-break: keep-all;}
 
     .hero {margin: 0 0 1.4rem;}
     .hero .eyebrow {font-size: 0.72rem; font-weight: 700; letter-spacing: 0.16em; color: #1F6F5C;}
@@ -85,7 +85,7 @@ st.markdown(
     div[data-testid="stButtonGroup"], div[data-testid="stButtonGroup"] > div {flex-wrap: wrap; row-gap: 0.4rem;}
 
     @media (max-width: 640px) {
-      .block-container {padding-left: 0.9rem; padding-right: 0.9rem; padding-top: 1.4rem;}
+      .block-container {padding-left: 0.9rem; padding-right: 0.9rem; padding-top: 3.6rem;}
       .hero h1 {font-size: 1.7rem;}
       .result-head h2 {font-size: 1.3rem;}
       div[data-testid="stButton"] button, div[data-testid="stDownloadButton"] button,
@@ -136,8 +136,7 @@ def _cached_collect(queries, sources, client_id, client_secret, display, sorts, 
     return payload
 
 
-def collect(queries, sources, client_id, client_secret, display, sorts):
-    api_base = get_setting("NAVER_API_BASE", naver.DEFAULT_API_BASE)
+def collect(queries, sources, client_id, client_secret, display, sorts, api_base):
     try:
         return _cached_collect(tuple(queries), tuple(sources), client_id, client_secret, display, tuple(sorts), api_base)
     except _PartialResult as partial:
@@ -145,8 +144,8 @@ def collect(queries, sources, client_id, client_secret, display, sorts):
 
 
 @st.cache_data(ttl=600, show_spinner=False)
-def cached_local(query: str, client_id: str, client_secret: str) -> list[dict[str, str]]:
-    return naver.search_local(query, client_id, client_secret, get_setting("NAVER_API_BASE", naver.DEFAULT_API_BASE))
+def cached_local(query: str, client_id: str, client_secret: str, api_base: str) -> list[dict[str, str]]:
+    return naver.search_local(query, client_id, client_secret, api_base)
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -260,199 +259,67 @@ def sidebar() -> tuple[str, str, str]:
 
 
 # ---------------------------------------------------------------- research run
-def _short(exc: Exception) -> str:
-    return str(exc).splitlines()[0][:160]
+class StreamlitReporter(research.Reporter):
+    """Shows pipeline progress in an st.status box and streams the answer into a placeholder."""
+
+    def __init__(self, status: Any = None, live: Any = None):
+        self.status = status
+        self.live = live
+        self.bar: Any = None
+        self.text = ""
+
+    def stage(self, label: str) -> None:
+        if self.status is not None:
+            self.status.update(label=label)
+
+    def note(self, text: str, icon: str = "") -> None:
+        if self.status is not None:
+            self.status.write(f":material/{icon}: {text}" if icon else text)
+
+    def progress(self, fraction: float, text: str) -> None:
+        if self.status is None:
+            return
+        if self.bar is None:
+            self.bar = self.status.progress(0.0, text=text)
+        self.bar.progress(min(max(fraction, 0.0), 1.0), text=text)
+
+    def answer_delta(self, text: str) -> None:
+        self.text += text
+        if self.live is not None:
+            self.live.markdown(report.for_display(self.text))
+
+    def answer_reset(self, message: str) -> None:
+        self.text = ""
+        if self.live is not None:
+            self.live.info(message, icon=":material/refresh:")
 
 
-def write_answer(
-    placeholder: Any, gemini_key: str, candidates: list[str], prompt: str, system: str, max_tokens: int
-) -> tuple[str, dict[str, str]]:
-    """Stream the answer into `placeholder`. If the stream dies half-way (server busy),
-    clear the partial text and redo it without streaming, preferring the other models."""
-    meta: dict[str, str] = {}
-    try:
-        with placeholder.container():
-            text = st.write_stream(gemini.generate_stream(
-                gemini_key, candidates, prompt, meta, system=system, max_output_tokens=max_tokens
-            ))
-        return (text if isinstance(text, str) else "".join(map(str, text))), meta
-    except gemini.StreamInterrupted as exc:
-        placeholder.empty()
-        others = [c for c in candidates if c != exc.model_id]
-        with placeholder.container(), st.spinner("응답이 중간에 끊겨 다시 작성하고 있습니다..."):
-            result = gemini.generate(
-                gemini_key, others + [exc.model_id], prompt, system=system, max_output_tokens=max_tokens
-            )
-        placeholder.empty()
-        return result.text, {
-            "model_id": result.model_id, "model_version": result.model_version, "finish_reason": result.finish_reason,
-        }
+def services() -> research.Services:
+    return research.Services(
+        collect=collect, search_local=cached_local, list_models=cached_models,
+        api_base=get_setting("NAVER_API_BASE", naver.DEFAULT_API_BASE),
+        free_models=get_setting("GEMINI_FREE_MODELS"),
+    )
 
 
-def extract_facts(
-    gemini_key: str, candidates: list[str], topic: str, checklist: list[str], items: list[dict[str, Any]], status: Any
-) -> tuple[list[str], int]:
-    """Stage 1: fact extraction per batch of CHUNK_SIZE, a few batches in parallel."""
-    chunks = [items[i:i + CHUNK_SIZE] for i in range(0, len(items), CHUNK_SIZE)]
-    total = len(chunks)
-
-    def work(index: int) -> str | None:
-        offset = index * CHUNK_SIZE
-        prompt = prompts.build_extract_prompt(
-            topic, checklist, prompts.format_sources(chunks[index], offset=offset), index + 1, total
-        )
-        try:
-            return gemini.generate(gemini_key, candidates, prompt, system=prompts.BASE_RULES, max_output_tokens=8192).text
-        except (gemini.GeminiError, requests.RequestException):
-            return None
-
-    progress = status.progress(0.0, text=f"묶음 0/{total}")
-    results: list[str | None] = [None] * total
-    with ThreadPoolExecutor(max_workers=EXTRACT_WORKERS) as pool:
-        futures = {pool.submit(work, i): i for i in range(total)}
-        done = 0
-        for future in futures:  # submission order; progress is approximate but stable
-            results[futures[future]] = future.result()
-            done += 1
-            progress.progress(done / total, text=f"묶음 {done}/{total}")
-    extracts = [text for text in results if text]
-    return extracts, total - len(extracts)
-
-
-def run_research(
-    *, topic: str, mode: str, request: str, sources: list[str], use_ai_plan: bool, use_body: bool,
-    use_local: bool, custom_queries: list[str], display: int, sort_label: str, analyze_count: int,
-    recency_label: str, question: str, model: str, keys: tuple[str, str, str],
-) -> None:
-    naver_id, naver_secret, gemini_key = keys
-    now = datetime.now().astimezone()
-    today = now.date()
+def run_research(options: research.Options, keys: research.Keys) -> None:
     status = st.status("조사를 시작합니다...", expanded=True)
     live = st.empty()
     try:
-        catalog = cached_models(gemini_key)
-        priority = gemini.free_model_priority(get_setting("GEMINI_FREE_MODELS"))
-        candidates = gemini.build_candidates(model, catalog, priority)
-        max_tokens = gemini.output_token_budget(catalog, candidates)
-
-        # 1) plan: queries + checklist
-        plan = prompts.fallback_plan(topic, mode)
-        if use_ai_plan:
-            status.update(label="AI가 검색어와 확인 항목을 만들고 있습니다...")
-            try:
-                planned = gemini.generate(
-                    gemini_key, candidates, prompts.build_plan_prompt(topic, today, mode, request, candidates[0]),
-                    json_mode=True, max_output_tokens=4096,
-                )
-                parsed = prompts.parse_plan(planned.text, topic)
-                if parsed and not parsed["searchable"]:
-                    # Not something to research (e.g. a question about the app): answer, don't search.
-                    status.update(label="검색할 주제가 아니라서 바로 답했습니다", state="complete", expanded=False)
-                    st.session_state["direct_reply"] = {"question": topic, "reply": parsed["reply"]}
-                    return
-                if parsed:
-                    plan = parsed
-                else:
-                    status.write(":material/warning: AI 검색 계획을 해석하지 못해 기본 검색어를 씁니다.")
-            except gemini.GeminiError as exc:
-                status.write(f":material/warning: AI 검색 계획 실패, 기본 검색어 사용: {_short(exc)}")
-        queries = custom_queries or plan["queries"]
-        status.write(":material/search: 검색어: " + " / ".join(queries))
-
-        # 2) search (+ map)
-        status.update(label="네이버에서 자료를 모으고 있습니다...")
-        results, stats, errors = collect(queries, sources, naver_id, naver_secret, display, SORT_OPTIONS[sort_label])
-        places: list[dict[str, str]] = []
-        map_note = ""
-        if use_local:
-            try:
-                places = cached_local(topic, naver_id, naver_secret)
-                if not places:
-                    map_note = "지도 검색 결과가 없습니다."
-            except naver.NaverAuthError:
-                map_note = "지도(지역) 검색 API 이용 신청이 안 되어 있어 지도 정보 없이 분석했습니다."
-            except (requests.RequestException, RuntimeError) as exc:
-                map_note = f"지도 검색 실패: {_short(exc)}"
-        filtered, removed = naver.filter_by_recency(results, RECENCY_OPTIONS[recency_label], today)
-        if use_body:
-            analyzed, dist = naver.stratify(filtered, analyze_count, today)
-        else:
-            analyzed = naver.rank_for_analysis(filtered)[:MAX_SNIPPETS_FOR_AI]
-            dist = {b: sum(1 for i in analyzed if naver.age_bucket(i, today) == b) for b in BUCKET_LABELS}
-        chosen = {id(item) for item in analyzed}
-        ordered = analyzed + [i for i in naver.rank_for_analysis(filtered) if id(i) not in chosen]
-        status.write(
-            f":material/inventory_2: {len(results)}개 수집 → 기간 밖 {removed}개 제외 → 분석 {len(analyzed)}개"
-            + (f" · 지도 {len(places)}곳" if use_local else "")
-        )
-        if errors:
-            status.write(f":material/warning: 일부 검색 실패 {len(errors)}건 (나머지로 계속 진행)")
-        if not analyzed and not places:
-            raise RuntimeError("조건에 맞는 검색 결과가 없습니다. 기간을 넓히거나 검색할 곳·검색어를 바꿔 보세요.")
-
-        # 3) body reading + 4) stage-1 extraction
-        extracts: list[str] = []
-        chunk_failed = 0
-        bodies = 0
-        if use_body and analyzed:
-            status.update(label="블로그 본문을 읽고 있습니다...")
-            bodies = crawler.fetch_bodies(analyzed)
-            status.write(f":material/article: 블로그 본문 {bodies}개 확보 (나머지는 검색 요약문 사용)")
-            status.update(label="AI가 글에서 사실 정보를 뽑고 있습니다...")
-            extracts, chunk_failed = extract_facts(gemini_key, candidates, topic, plan["checklist"], analyzed, status)
-            if chunk_failed:
-                status.write(f":material/warning: {chunk_failed}개 묶음 추출 실패 (해당 글은 분석에서 빠짐)")
-            if not extracts:
-                status.write(":material/warning: 사실 추출이 모두 실패해 요약문 방식으로 분석합니다.")
-
-        # 5) final analysis (streamed)
-        status.update(label="AI가 최종 정리를 하고 있습니다...")
-        common = {"mode": mode, "request": request, "places": places}
-        if extracts:
-            prompt = prompts.build_final_prompt(topic, question, plan, analyzed, extracts, today, dist, **common)
-        else:
-            prompt = prompts.build_summary_prompt(topic, question, plan, analyzed[:MAX_SNIPPETS_FOR_AI], today, **common)
-        summary, meta = write_answer(live, gemini_key, candidates, prompt, prompts.BASE_RULES, max_tokens)
-        live.empty()
-        status.update(label="조사 완료", state="complete", expanded=False)
-    except (gemini.GeminiError, naver.NaverAuthError, RuntimeError, requests.RequestException) as exc:
+        outcome = research.run(options, keys, StreamlitReporter(status, live), services())
+    except research.ResearchError as exc:
         live.empty()
         status.update(label="조사 실패", state="error", expanded=True)
         st.error(str(exc))
         return
-
-    run = {
-        "id": f"{now:%Y%m%d-%H%M%S}-{hashlib.sha1(topic.encode('utf-8')).hexdigest()[:6]}",
-        "created": now.strftime("%Y-%m-%d %H:%M"),
-        "topic": topic,
-        "mode": mode,
-        "mode_label": prompts.MODES[mode]["label"],
-        "request": request,
-        "research_question": question,
-        "plan": plan,
-        "queries": queries,
-        "source_labels": [naver.SOURCES[s]["label"] for s in sources],
-        "sort": sort_label,
-        "recency_label": recency_label,
-        "removed_by_recency": removed,
-        "stats": stats,
-        "errors": errors,
-        "results": ordered,  # analyzed items first, so [n] numbers match everywhere
-        "analyzed_count": len(analyzed),
-        "dist": dist,
-        "use_body": use_body,
-        "bodies_fetched": bodies,
-        "extracts": extracts,
-        "chunk_failed": chunk_failed,
-        "places": places,
-        "map_note": map_note,
-        "summary": summary,
-        "requested_model": model,
-        "model_id": meta.get("model_id", ""),
-        "model_version": meta.get("model_version", ""),
-        "finish_reason": meta.get("finish_reason", ""),
-        "chat": [],
-    }
+    live.empty()
+    if outcome["type"] == "direct":
+        # Not something to research (e.g. a question about the app): answered, not searched.
+        status.update(label="검색할 주제가 아니라서 바로 답했습니다", state="complete", expanded=False)
+        st.session_state["direct_reply"] = {"question": outcome["question"], "reply": outcome["reply"]}
+        return
+    status.update(label="조사 완료", state="complete", expanded=False)
+    run = outcome["run"]
     st.session_state["run"] = run
     st.session_state["page_limit"] = PAGE_SIZE
     try:
@@ -464,13 +331,11 @@ def run_research(
 # ---------------------------------------------------------------- result view
 def render_run(run: dict[str, Any], model: str, gemini_key: str) -> None:
     results = run["results"]
-    plan = run["plan"]
     linked, cited, invalid = report.link_citations(run["summary"], results)
 
     meta = " · ".join(html.escape(x) for x in (
         run["created"], run.get("mode_label", ""), ", ".join(run["source_labels"]), run["recency_label"]) if x)
-    chips = [("수집", len(results)), ("분석", run["analyzed_count"]), ("본문", run.get("bodies_fetched", 0)), ("인용", len(cited))]
-    chips += [(BUCKET_LABELS[k], v) for k, v in (run.get("dist") or {}).items() if v]
+    chips = research.summary_chips(run, len(cited))
     st.markdown(
         f"""<div class="result-head">
           <div class="label">RESULT</div>
@@ -485,29 +350,12 @@ def render_run(run: dict[str, Any], model: str, gemini_key: str) -> None:
         with st.expander(f"일부 검색 실패 {len(run['errors'])}건 — 나머지 결과로 분석했습니다", icon=":material/warning:"):
             for error in run["errors"]:
                 st.text(error)
-    if run.get("chunk_failed"):
-        st.warning(f"{run['chunk_failed']}개 묶음의 사실 추출이 실패해 일부 글이 분석에서 빠졌습니다.")
     with st.expander("검색 상세", icon=":material/info:"):
-        origin = "AI 생성" if plan.get("source") == "ai" else "기본 규칙"
-        st.markdown(f"**검색어** ({origin}): {report.escape_md(' / '.join(run['queries']))}")
-        st.markdown(f"**분류:** {report.escape_md(plan['category'])}")
-        st.markdown(f"**확인 항목:** {report.escape_md(', '.join(plan['checklist']))}")
-        if plan.get("scope_note"):
-            st.markdown(f"**조사 범위:** {report.escape_md(plan['scope_note'])}")
-        if run.get("request"):
-            st.markdown(f"**추가 요청:** {report.escape_md(run['request'])}")
-        for stat in run["stats"]:
-            st.markdown(f"- {stat['source_label']} · {report.escape_md(stat['query'])}: 전체 약 {stat['total']:,}건 중 {stat['collected']}개")
-        if run["removed_by_recency"]:
-            st.caption(f"기간 필터로 {run['removed_by_recency']}개를 뺐습니다.")
+        st.markdown(research.details_markdown(run))
 
     st.markdown('<div class="section-title">AI 분석</div>', unsafe_allow_html=True)
-    if run["requested_model"] != gemini.AUTO_FREE_MODEL and run["model_id"] != run["requested_model"]:
-        st.info(f"선택한 {run['requested_model']} 대신 {run['model_id']}로 분석했습니다.")
-    if run["finish_reason"] == "MAX_TOKENS":
-        st.warning("답변이 길이 제한에 걸려 끝부분이 잘렸습니다. 분석 글 수를 줄이거나 기간을 좁혀 다시 조사하세요.")
-    elif run["finish_reason"] not in ("", "STOP"):
-        st.warning(f"답변이 정상적으로 끝나지 않았습니다 (사유: {run['finish_reason']}).")
+    for notice in research.answer_notices(run):
+        (st.info if notice["level"] == "info" else st.warning)(notice["text"])
     with st.container(border=True):
         st.markdown(report.for_display(linked))
         st.caption(f"분석 모델 {run['model_version'] or run['model_id']}")
@@ -528,7 +376,7 @@ def render_run(run: dict[str, Any], model: str, gemini_key: str) -> None:
                 st.markdown(report.for_display(report.link_citations(text, results)[0]))
 
     d1, d2, d3 = st.columns(3)
-    safe_name = "".join(ch for ch in run["topic"] if ch.isalnum() or ch in " _-").strip()[:30] or "report"
+    safe_name = research.safe_filename(run["topic"])
     d1.download_button("보고서", report.to_markdown(run).encode("utf-8"), f"{safe_name}.md", "text/markdown",
                        icon=":material/description:", width="stretch")
     d2.download_button("엑셀(CSV)", report.to_csv(run), f"{safe_name}.csv", "text/csv",
@@ -579,23 +427,12 @@ def render_chat(run: dict[str, Any], model: str, gemini_key: str) -> None:
         return
     with st.chat_message("user"):
         st.markdown(report.for_display(question))
-    analyzed = results[: run["analyzed_count"]]
     try:
-        catalog = cached_models(gemini_key)
-        candidates = gemini.build_candidates(model, catalog, gemini.free_model_priority(get_setting("GEMINI_FREE_MODELS")))
         with st.chat_message("assistant"):
-            answer, _ = write_answer(
-                st.empty(), gemini_key, candidates,
-                prompts.build_followup_prompt(
-                    run["topic"], analyzed, run["summary"], run["chat"], question, datetime.now().date(),
-                    extracts=run.get("extracts"), places=run.get("places"),
-                ),
-                prompts.FOLLOWUP_RULES, gemini.output_token_budget(catalog, candidates),
-            )
-    except (gemini.GeminiError, requests.RequestException) as exc:
+            research.followup(run, question, model, gemini_key, StreamlitReporter(live=st.empty()), services())
+    except research.ResearchError as exc:
         st.error(str(exc))
         return
-    run["chat"] += [{"role": "user", "content": question}, {"role": "assistant", "content": str(answer)}]
     try:
         history.save(run)
     except OSError:
@@ -663,17 +500,15 @@ with st.expander("상세 설정", icon=":material/tune:"):
         st.code("\n".join(rule_queries), language=None)
 
     col1, col2 = st.columns(2)
-    display = col1.selectbox("검색어당 수집 개수", [10, 20, 30, 50, 100], index=2)
+    display = col1.selectbox("검색어당 수집 개수", research.DISPLAY_OPTIONS, index=2)
     sort_label = col2.selectbox("정렬", list(SORT_OPTIONS))
     col3, col4 = st.columns(2)
     analyze_count = col3.selectbox(
-        "분석할 글 수", [30, 60, 100], index=2, disabled=not use_body,
+        "분석할 글 수", research.ANALYZE_OPTIONS, index=2, disabled=not use_body,
         help="본문 읽기를 켰을 때 시기별로 고르게(최근 3개월 40% · 1년 이내 40% · 그 이전 20%) 뽑습니다.",
     )
     recency_label = col4.selectbox("기간", list(RECENCY_OPTIONS), help="웹문서·카페·지식iN은 날짜가 없어 항상 포함됩니다.")
-    if use_body:
-        calls = -(-analyze_count // CHUNK_SIZE) + 1 + (1 if use_ai_plan else 0)
-        st.caption(f"조사 1번에 Gemini 호출 약 {calls}회")
+    st.caption(f"조사 1번에 Gemini 호출 약 {research.estimated_calls(use_body, use_ai_plan, int(analyze_count))}회")
 
     default_question = prompts.default_research_question(topic)
     research_question = default_question
@@ -689,7 +524,7 @@ with st.expander("상세 설정", icon=":material/tune:"):
         try:
             catalog = cached_models(gemini_key)
         except (gemini.GeminiError, requests.RequestException) as exc:
-            st.caption(f"모델 목록 조회 실패: {_short(exc)}")
+            st.caption(f"모델 목록 조회 실패: {research.short_error(exc)}")
     options = [gemini.AUTO_FREE_MODEL] + [m["id"] for m in catalog]
     labels = {gemini.AUTO_FREE_MODEL: "자동 선택 · 무료 등급 우선 (권장)"}
     labels.update({m["id"]: f"{m['display_name']} · {m['id']}" for m in catalog})
@@ -712,22 +547,19 @@ if first_model:
 
 if start:
     st.session_state.pop("direct_reply", None)
-    if not topic.strip():
-        st.error("먼저 조사 주제를 입력하세요.")
-    elif not sources:
-        st.error("상세 설정에서 검색할 곳을 하나 이상 고르세요.")
-    elif not naver_id or not naver_secret:
-        st.error("NAVER API HUB 키가 없습니다. 사이드바에서 입력하거나 .env / Secrets에 저장하세요.")
-    elif not gemini_key:
-        st.error("Gemini API 키가 없습니다. 사이드바에서 입력하거나 .env / Secrets에 저장하세요.")
+    research_options = research.Options(
+        topic=topic, mode=mode, request=request, sources=list(sources or []),
+        use_ai_plan=use_ai_plan, use_body=use_body, use_local=use_local, custom_queries=custom_queries,
+        display=int(display), sort_label=sort_label, analyze_count=int(analyze_count),
+        recency_label=recency_label, question=research_question, model=model,
+    )
+    keys = research.Keys(naver_id, naver_secret, gemini_key)
+    problem = research.validate(research_options, keys)
+    if problem:
+        where = " 사이드바에서 입력하거나 .env / Secrets에 저장하세요." if "키" in problem else ""
+        st.error(problem + where)
     else:
-        run_research(
-            topic=topic.strip(), mode=mode, request=request.strip(), sources=list(sources),
-            use_ai_plan=use_ai_plan, use_body=use_body, use_local=use_local, custom_queries=custom_queries,
-            display=int(display), sort_label=sort_label, analyze_count=int(analyze_count),
-            recency_label=recency_label, question=research_question, model=model,
-            keys=(naver_id, naver_secret, gemini_key),
-        )
+        run_research(research_options, keys)
 
 if st.session_state.get("direct_reply"):
     direct = st.session_state["direct_reply"]

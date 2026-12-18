@@ -1,6 +1,7 @@
 """Local research history: history/<id>.json plus a small <id>.meta.json for the list.
 
 On Streamlit Community Cloud the disk is reset on restart, so history there is temporary.
+The Android app points HISTORY_DIR at its private files folder (mobile_bridge.setup).
 """
 from __future__ import annotations
 
@@ -13,7 +14,7 @@ HISTORY_DIR = BASE_DIR / "history"
 
 
 def save(run: dict[str, Any]) -> None:
-    HISTORY_DIR.mkdir(exist_ok=True)
+    HISTORY_DIR.mkdir(parents=True, exist_ok=True)
     run_id = run["id"]
     (HISTORY_DIR / f"{run_id}.json").write_text(json.dumps(run, ensure_ascii=False), encoding="utf-8")
     meta = {"id": run_id, "created": run["created"], "topic": run["topic"], "count": len(run["results"])}
