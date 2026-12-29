@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Magnifier over a document: research with sources. Safe zone is the middle 66dp. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path android:fillColor="#FFFFFF" android:fillAlpha="0.9"
+        android:pathData="M34,32h30a4,4 0,0 1,4 4v10h-6v-8h-26v34h14v6h-16a4,4 0,0 1,-4 -4v-38a4,4 0,0 1,4 -4z" />
+    <path android:fillColor="#FFFFFF" android:fillAlpha="0.9" android:pathData="M40,44h18v4h-18z" />
+    <path android:fillColor="#FFFFFF" android:fillAlpha="0.9" android:pathData="M40,52h10v4h-10z" />
+    <path android:fillColor="#FFFFFF" android:fillType="evenOdd"
+        android:pathData="M64,50a12,12 0,1 1,-0.01 0zM64,55a7,7 0,1 0,0.01 0z" />
+    <path android:fillColor="#FFFFFF"
+        android:pathData="M71.5,69.3l3.5,-3.5l9,9l-3.5,3.5z" />
+</vector>
