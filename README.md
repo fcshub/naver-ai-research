@@ -20,7 +20,7 @@
 - 광고·협찬 의심 표시, 기간 필터
 - 검색이 일부 실패해도 계속 진행합니다. Gemini가 혼잡하면 다른 모델로 넘어가고, 답변이 잘리면 경고합니다.
 - 조사 기록(사이드바), 보고서(.md)·CSV·JSON 내려받기
-- 비밀번호 잠금(`APP_PASSWORD`), 휴대폰 화면 최적화, 같은 Wi-Fi에서 QR 접속
+- Google 로그인(허용한 계정만) 또는 비밀번호 잠금(`APP_PASSWORD`), 휴대폰 화면 최적화, 같은 Wi-Fi에서 QR 접속
 
 ## 설정
 
@@ -34,6 +34,8 @@ GEMINI_MODEL=auto-free
 APP_PASSWORD=...            # 비워 두면 잠금 없음
 # GEMINI_FREE_MODELS=gemini-3.5-flash-lite,gemini-3.8-flash   # 자동 선택 순서
 ```
+
+클라우드에 배포한 웹 앱은 비밀번호 대신 Google 로그인으로 잠글 수 있습니다. 설정 방법은 [README_MOBILE_CLOUD.md](README_MOBILE_CLOUD.md#3-google-로그인-권장)에 있습니다.
 
 카페·지식iN·뉴스·지도 검색은 NAVER API HUB에서 해당 API를 이용 신청해야 결과가 나옵니다.
 
@@ -58,6 +60,7 @@ API를 호출하지 않는 테스트입니다.
 | 파일 | 역할 |
 |---|---|
 | `app.py` | 화면과 전체 흐름 |
+| `auth.py` | 웹 앱 Google 로그인: 허용한 이메일 확인 |
 | `naver.py` | 네이버 검색·지도·중복 제거·기간별 선택 |
 | `crawler.py` | 블로그 본문 읽기 |
 | `gemini.py` | Gemini 호출(모델 선택, 재시도, 실시간 출력) |

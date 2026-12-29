@@ -20,7 +20,9 @@ from typing import Any
 
 import requests
 import streamlit as st
+from streamlit.errors import StreamlitAuthError
 
+import auth
 import config
 import crawler
 import gemini
@@ -97,12 +99,46 @@ st.markdown(
 
 
 # ---------------------------------------------------------------- access
+def login_title() -> None:
+    st.markdown('<div class="hero"><div class="eyebrow">NAVER RESEARCH</div><h1>네이버 리서치</h1></div>', unsafe_allow_html=True)
+
+
+def require_login() -> None:
+    """Stop here unless the visitor may use the app: Google login when it is set up, else APP_PASSWORD."""
+    if auth.google_login_required():
+        require_google_login()
+    else:
+        require_password()
+
+
+def require_google_login() -> None:
+    if not auth.allowed_emails():
+        login_title()
+        st.error("Secrets에 ALLOWED_EMAILS(허용할 Google 이메일)가 없어 앱을 잠갔습니다.")
+        st.stop()
+    if st.user.get("is_logged_in"):
+        if auth.is_allowed(st.user):
+            return
+        login_title()
+        st.error(f"{st.user.get('email') or '이 계정'}은(는) 이 앱을 쓸 수 있는 계정이 아닙니다.")
+        if st.button("다른 계정으로 로그인", icon=":material/logout:", width="stretch"):
+            st.logout()
+        st.stop()
+    login_title()
+    if st.button("Google 계정으로 로그인", type="primary", icon=":material/login:", width="stretch"):
+        try:
+            st.login()
+        except StreamlitAuthError:
+            st.error("Google 로그인 설정이 완성되지 않았습니다. Secrets의 [auth] 항목을 확인하세요.")
+    st.stop()
+
+
 def require_password() -> None:
     """If APP_PASSWORD is set (.env or Secrets), ask for it before anything else."""
     password = get_setting("APP_PASSWORD")
     if not password or st.session_state.get("authed"):
         return
-    st.markdown('<div class="hero"><div class="eyebrow">NAVER RESEARCH</div><h1>네이버 리서치</h1></div>', unsafe_allow_html=True)
+    login_title()
     with st.form("login"):
         entered = st.text_input("비밀번호", type="password")
         submitted = st.form_submit_button("들어가기", type="primary", width="stretch")
@@ -253,9 +289,15 @@ def sidebar() -> tuple[str, str, str]:
             if records and os.name != "nt":
                 st.caption("클라우드에서는 앱이 재시작되면 기록이 지워집니다. 필요한 결과는 내려받아 두세요.")
 
-        if get_setting("APP_PASSWORD") and st.button("로그아웃", icon=":material/logout:", width="stretch"):
+        google = auth.google_login_required()
+        if google:
+            st.caption(f"로그인: {st.user.get('email')}")
+        if (google or get_setting("APP_PASSWORD")) and st.button("로그아웃", icon=":material/logout:", width="stretch"):
             st.session_state.clear()
-            st.rerun()
+            if google:
+                st.logout()
+            else:
+                st.rerun()
     return naver_id.strip(), naver_secret.strip(), gemini_key.strip()
 
 
@@ -604,7 +646,7 @@ def render_chat(run: dict[str, Any], model: str, gemini_key: str) -> None:
 
 
 # ---------------------------------------------------------------- page
-require_password()
+require_login()
 naver_id, naver_secret, gemini_key = sidebar()
 
 st.markdown(
