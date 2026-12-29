@@ -64,10 +64,48 @@ GEMINI_MODEL = "auto-free"
 APP_PASSWORD = "앱_접속_비밀번호"
 ```
 
-4. 배포 후 App settings → Sharing에서 **Only specific people can view this app**으로 설정합니다.
+4. 아래 [Google 로그인](#3-google-로그인-권장)을 설정합니다. 앱이 공개(public) 상태여도 허용한 계정만 들어올 수 있습니다.
+   - 비공개 앱 자리가 남아 있으면 App settings → Sharing에서 **Only specific people can view this app**을 골라도 됩니다(계정당 1개).
 5. 생성된 `https://....streamlit.app` 주소를 휴대폰에서 엽니다.
 
 클라우드 서버는 재시작하면 디스크가 초기화됩니다. 그래서 **조사 기록이 사라질 수 있습니다.** 남겨야 하는 결과는 보고서(.md)나 CSV로 내려받으세요.
+
+### 3) Google 로그인 (권장)
+
+한 번 로그인하면 그 브라우저에서 30일 동안 유지됩니다. 설정하면 `APP_PASSWORD`는 묻지 않습니다.
+
+**Google에서 로그인용 키 만들기**
+
+1. https://console.cloud.google.com/auth/overview 에서 프로젝트를 고르거나 새로 만들고, 앱 이름과 이메일을 입력합니다. 대상(Audience)은 **외부(External)**를 고릅니다.
+2. **대상(Audience) → 테스트 사용자**에 내 Google 이메일을 추가합니다. 게시 상태는 '테스트' 그대로 둡니다.
+3. **클라이언트(Clients) → 클라이언트 만들기**에서 유형을 **웹 애플리케이션**으로 고릅니다.
+4. **승인된 리디렉션 URI**에 `https://내앱주소.streamlit.app/oauth2callback`을 넣고 만듭니다.
+5. 나온 클라이언트 ID와 보안 비밀번호를 복사합니다.
+
+**Streamlit Secrets에 넣기**
+
+App settings → Secrets에서 기존 내용은 그대로 두고 **맨 아래**에 붙여넣습니다. `[auth]` 아래에 다른 키를 두지 마세요.
+
+```toml
+ALLOWED_EMAILS = "me@gmail.com"
+
+[auth]
+redirect_uri = "https://내앱주소.streamlit.app/oauth2callback"
+cookie_secret = "길고_무작위인_값"
+client_id = "....apps.googleusercontent.com"
+client_secret = "...."
+server_metadata_url = "https://accounts.google.com/.well-known/openid-configuration"
+```
+
+- `cookie_secret`은 `openssl rand -hex 32`로 만듭니다. 외울 필요가 없습니다. 바꾸면 모든 기기에서 로그아웃됩니다.
+- 여러 명을 허용하려면 `ALLOWED_EMAILS = "me@gmail.com, you@gmail.com"`처럼 씁니다. 지운 사람은 바로 막힙니다.
+- `ALLOWED_EMAILS`와 `[auth]` 중 하나만 있으면 앱은 열리지 않고 잠긴 채로 있습니다. **둘 다 없으면 `APP_PASSWORD`로 돌아가고, 그것도 없으면 누구나 쓸 수 있습니다.** 그래서 `APP_PASSWORD`도 남겨 두세요.
+- `cloud_secrets_to_clipboard.bat`이 복사하는 내용에는 Google 로그인 설정이 없습니다. Secrets를 통째로 바꿀 때는 위 내용을 다시 붙여넣으세요.
+
+**로그인이 안 될 때**
+
+- `redirect_uri_mismatch`: Google에 등록한 주소와 Secrets의 `redirect_uri`가 글자 하나까지 같아야 합니다. 앱 주소를 바꿨다면 두 곳 모두 고치세요.
+- `disallowed_useragent`: 카카오톡 같은 앱 안의 브라우저에서는 Google 로그인이 막힙니다. Chrome이나 Safari로 여세요.
 
 ---
 

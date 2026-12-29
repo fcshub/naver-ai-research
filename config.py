@@ -44,6 +44,17 @@ def secret_names() -> list[str]:
     return sorted(_secrets())
 
 
+def has_section(name: str) -> bool:
+    """Whether the Streamlit secrets contain a [name] section."""
+    try:
+        import streamlit as st
+
+        return name in st.secrets
+    except Exception:
+        # st.secrets raises when no secrets.toml exists locally.
+        return False
+
+
 def _read(name: str) -> str:
     value = _secrets().get(name.upper())
     if value:
