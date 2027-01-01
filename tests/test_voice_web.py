@@ -69,6 +69,13 @@ def test_next_recording_drops_the_last_request(page):
     assert page.runs == [("삼척 해변 맛집", "주차 편한 곳"), ("무선 청소기 추천", "")]
 
 
+def test_unclear_recording_fills_the_form_and_waits(page):
+    page.heard = {"topic": "합정 카페", "request": "", "heard": "합정 카페 알려줘", "clear": False}
+    record(page, "a")
+    assert page.runs == [] and "합정 카페 알려줘" in page.app.warning[0].value
+    assert page.app.text_input(key="topic_input").value == "합정 카페"
+
+
 def test_unheard_recording_starts_nothing(page):
     page.heard = None
     record(page, "a")

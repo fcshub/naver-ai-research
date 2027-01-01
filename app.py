@@ -314,7 +314,7 @@ def mic_allowed() -> bool:
     return url.scheme != "http" or url.hostname in ("localhost", "127.0.0.1", "::1")
 
 
-def listen(recording: Any, kind: str, gemini_key: str) -> dict[str, str] | None:
+def listen(recording: Any, kind: str, gemini_key: str) -> dict[str, Any] | None:
     """What was said in `recording`, or None after telling the user why not."""
     try:
         with st.spinner("말씀하신 내용을 글로 옮기고 있어요..."):
@@ -325,7 +325,7 @@ def listen(recording: Any, kind: str, gemini_key: str) -> dict[str, str] | None:
 
 
 def topic_by_voice(gemini_key: str) -> bool:
-    """Fill the search form from a new recording; True when it did, and the research should start.
+    """Fill the search form from a new recording; True when the research should start right away.
     Must run before the form: its fields cannot be set after they are drawn."""
     if not mic_allowed():
         st.caption(":material/mic_off: 이 주소(http)에서는 브라우저가 마이크를 막습니다. https 주소로 열면 말로 입력할 수 있어요.")
@@ -344,7 +344,11 @@ def topic_by_voice(gemini_key: str) -> bool:
     st.session_state["topic_input"] = heard["topic"]
     # Also when empty: a request left from the last research must not go into this one unseen.
     st.session_state["request_input"] = heard["request"]
-    st.caption(":material/check: 아래처럼 알아듣고 조사를 시작했어요. 잘못 들었으면 다시 말하거나 고쳐서 **조사 시작**을 누르세요.")
+    said = f"들은 말: “{report.escape_md(heard.get('heard') or heard['topic'])}”"
+    if not heard.get("clear", True):
+        st.warning(f"{said}\n\n주변 소리가 커서 잘못 들었을 수 있어요. 아래 칸이 맞으면 **조사 시작**을 누르고, 아니면 다시 말해 주세요.")
+        return False
+    st.caption(f":material/check: {said} — 조사를 시작했어요. 잘못 들었으면 다시 말하거나 고쳐서 **조사 시작**을 누르세요.")
     return True
 
 

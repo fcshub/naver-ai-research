@@ -28,6 +28,9 @@ MAX_OUTPUT_TOKENS_CAP = 16384
 WAV_BYTES_PER_SECOND = 16_000 * 2  # recordings are 16 kHz, 16 bit, mono
 AUDIO_TOKENS_PER_SECOND = 32
 SILENCE_LEVEL = 40  # mean loudness out of 32768; quiet speech is in the hundreds
+SPEECH_PEAK = 16_000  # quiet recordings are made this loud: models drop words of quiet speech
+MAX_GAIN = 30
+CLEAR_RATIO = 5  # speech this many times louder than the background; measured: 6 is written down right, 4 is not
 
 # Free-tier limits are per model per project: requests per minute, input tokens per minute and
 # requests per day. TPM is 250K for the free text models, so stay a little under it and wait
@@ -356,19 +359,78 @@ def has_sound(wav: bytes) -> bool:
     )
 
 
+def _read_wav(wav: bytes) -> tuple[Any, array.array] | None:
+    """(format, samples) of a 16 bit recording, or None when it is something else."""
+    try:
+        with wave.open(io.BytesIO(wav)) as recording:
+            if recording.getsampwidth() != 2:
+                return None
+            return recording.getparams(), array.array("h", recording.readframes(recording.getnframes()))
+    except (wave.Error, EOFError):
+        return None
+
+
+def is_clear(wav: bytes) -> bool:
+    """False when the background is about as loud as the speech. Models then write down words nobody
+    said and still call them certain, so this is measured and not asked."""
+    read = _read_wav(wav)
+    if read is None:
+        return True
+    params, samples = read
+    step = params.framerate * params.nchannels // 50  # 20 ms: short enough to catch the gaps between syllables
+    levels = sorted(sum(map(abs, samples[i:i + step])) / step for i in range(0, len(samples) - step + 1, step))
+    if not levels:
+        return True
+    return levels[int(len(levels) * 0.9)] >= CLEAR_RATIO * levels[int(len(levels) * 0.1)]
+
+
+def prepare_speech(wav: bytes) -> bytes:
+    """The recording with quiet speech made louder and a little silence around it, so that a model
+    does not miss the first word."""
+    read = _read_wav(wav)
+    if read is None or not read[1]:
+        return wav
+    params, samples = read
+    second = params.framerate * params.nchannels
+    step = second // 10
+    peaks = sorted(max(map(abs, samples[i:i + step])) for i in range(0, len(samples), step))
+    peak = peaks[-3] if len(peaks) > 10 else peaks[-1]  # a click or two must not count as the speech
+    gain = min(MAX_GAIN, SPEECH_PEAK / max(1, peak))
+    if gain > 1:
+        samples = array.array("h", [max(-32768, min(32767, int(x * gain))) for x in samples])
+    silence = array.array("h", bytes(2 * params.nchannels * (params.framerate // 2)))
+    out = io.BytesIO()
+    with wave.open(out, "wb") as recording:
+        recording.setnchannels(params.nchannels)
+        recording.setsampwidth(2)
+        recording.setframerate(params.framerate)
+        recording.writeframes((silence + samples + silence).tobytes())
+    return out.getvalue()
+
+
+class _Busy(Exception):
+    """A quick call would have to wait for this model."""
+
+
+def _no_waiting(seconds: float, reason: str) -> None:
+    raise _Busy(reason)
+
+
 def _backoff(attempt: int) -> None:
     time.sleep(min(2 ** (attempt - 1), 8) + random.uniform(0, 0.4))
 
 
 def _open(
     api_key: str, candidates: list[str], payload: dict[str, Any], stream: bool, waiter: Waiter | None = None,
+    quick: bool = False,
 ) -> tuple[requests.Response, str]:
     """POST to the first candidate that answers 200.
 
     Models whose daily quota is used up are skipped. A per-minute 429 waits as long as Google asks
     and retries the same model; a daily 429 marks the model used up until the reset and moves on.
-    Input tokens are paced per model so a burst of calls stays under the per-minute budget."""
-    waiter = waiter or _sleep_waiter
+    Input tokens are paced per model so a burst of calls stays under the per-minute budget.
+    quick: someone is waiting for a short answer; try each model once, without waiting for any."""
+    waiter = _no_waiting if quick else waiter or _sleep_waiter
     headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
     tokens = _payload_tokens(payload)
     failures: list[str] = []
@@ -380,13 +442,18 @@ def _open(
         url = f"{API_BASE}/models/{candidate}:{method}"
         attempt = minute_waits = 0
         while True:
-            quota.reserve(candidate, tokens, waiter)
             try:
-                response = requests.post(url, headers=headers, json=payload, timeout=(20, 180), stream=stream)
+                quota.reserve(candidate, tokens, waiter)
+                response = requests.post(
+                    url, headers=headers, json=payload, timeout=(10, 25) if quick else (20, 180), stream=stream,
+                )
+            except _Busy as exc:
+                failures.append(f"{candidate}: {exc}")
+                break
             except requests.RequestException as exc:
                 failures.append(f"{candidate}: 네트워크 오류 - {exc}")
                 attempt += 1
-                if attempt < MAX_RETRIES_PER_MODEL:
+                if attempt < MAX_RETRIES_PER_MODEL and not quick:
                     _backoff(attempt)
                     continue
                 break
@@ -401,13 +468,13 @@ def _open(
                     quota.mark_exhausted(candidate)
                     break  # next model; this one is skipped until the daily reset
                 minute_waits += 1
-                if minute_waits <= MAX_MINUTE_WAITS:
+                if minute_waits <= MAX_MINUTE_WAITS and not quick:
                     waiter(min(MAX_WAIT_SECONDS, delay or DEFAULT_RETRY_SECONDS), f"{candidate} 분당 한도에 걸려")
                     continue
                 break
             if response.status_code in RETRIABLE_CODES:
                 attempt += 1
-                if attempt < MAX_RETRIES_PER_MODEL:
+                if attempt < MAX_RETRIES_PER_MODEL and not quick:
                     _backoff(attempt)
                     continue
                 break  # try the next model
@@ -458,10 +525,12 @@ def generate(
     max_output_tokens: int = 8192,
     waiter: Waiter | None = None,
     wav: bytes | None = None,
+    quick: bool = False,
 ) -> GenerationResult:
-    """One whole answer. `wav` is a recording that the prompt refers to."""
+    """One whole answer. `wav` is a recording that the prompt refers to; quick: see _open."""
     response, model_id = _open(
-        api_key, candidates, _payload(prompt, system, json_mode, max_output_tokens, wav), stream=False, waiter=waiter
+        api_key, candidates, _payload(prompt, system, json_mode, max_output_tokens, wav), stream=False, waiter=waiter,
+        quick=quick,
     )
     text, finish, version = parse_chunk(response.json())
     if not text.strip():

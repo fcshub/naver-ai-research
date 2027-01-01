@@ -272,26 +272,27 @@ VOICE_RULES = """당신은 한국어 녹음을 글로 옮기는 받아쓰기 도
 
 
 def build_voice_topic_prompt() -> str:
-    return """첨부한 녹음은 사용자가 조사할 내용을 말한 것이다. 아래 JSON으로만 답한다.
-{"topic": "조사 주제", "request": "추가 요청"}
+    return """첨부한 녹음은 사용자가 조사할 내용을 말한 것이다. 아래 JSON으로만, 이 순서대로 답한다.
+{"heard": "들린 말 전체", "topic": "조사 주제", "request": "추가 요청"}
 
-- topic: 무엇을 찾는지 검색창에 넣을 짧은 말. '찾아줘', '알려줘' 같은 부탁하는 말은 뺀다. 지역·제품·가게 이름은 들린 그대로 쓴다.
+- heard: 첫 단어부터 끝까지 들린 말을 빠짐없이 받아쓴다.
+- topic: heard에서 무엇을 찾는지 검색창에 넣을 짧은 말. '찾아줘', '알려줘' 같은 부탁하는 말은 뺀다. 지역·제품·가게 이름은 빠뜨리지 않고 들린 그대로 쓴다.
 - request: topic에 넣지 않은, 말로 덧붙인 조건. 들린 말 그대로 쓰고, 말하지 않았으면 빈 문자열.
 - 주제인지 조건인지 애매하면 topic에 넣는다.
 
-형식 예(내용은 녹음과 관계없다): "음 무선 청소기 추천 좀 해줘 가벼운 걸로" → {"topic": "무선 청소기 추천", "request": "가벼운 걸로"}"""
+형식 예(내용은 녹음과 관계없다): "음 무선 청소기 추천 좀 해줘 가벼운 걸로" → {"heard": "무선 청소기 추천 좀 해줘 가벼운 걸로", "topic": "무선 청소기 추천", "request": "가벼운 걸로"}"""
 
 
 def build_voice_question_prompt() -> str:
     return """첨부한 녹음은 조사 결과를 보고 이어서 묻는 말이다. 아래 JSON으로만 답한다.
 {"question": "들린 질문"}
 
-- question: 들린 말을 그대로 옮긴다. 줄이거나 답하지 않는다."""
+- question: 첫 단어부터 끝까지 들린 말을 그대로 옮긴다. 줄이거나 답하지 않는다."""
 
 
 # What a recording can be for: its prompt and the fields of the reply (the first one must not be empty).
 VOICE_KINDS = {
-    "topic": (build_voice_topic_prompt, ("topic", "request")),
+    "topic": (build_voice_topic_prompt, ("topic", "request", "heard")),
     "question": (build_voice_question_prompt, ("question",)),
 }
 

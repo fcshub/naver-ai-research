@@ -489,8 +489,9 @@ def followup(
 
 def transcribe(
     wav: bytes, kind: str, gemini_key: str, reporter: Reporter | None = None, services: Services | None = None,
-) -> dict[str, str]:
-    """What was said in a recording. kind "topic": {"topic", "request"}, "question": {"question"}.
+) -> dict[str, Any]:
+    """What was said in a recording. kind "topic": {"topic", "request", "heard"}, "question": {"question"};
+    both with "clear": False when it may well be wrong and the user should check it first.
     The recording goes to Gemini and is not saved here."""
     build_prompt, fields = prompts.VOICE_KINDS[kind]
     if not gemini_key:
@@ -499,19 +500,36 @@ def transcribe(
         raise ResearchError(f"녹음이 너무 깁니다. {MAX_RECORDING_SECONDS // 60}분 안으로 다시 말해 주세요.")
     if not gemini.has_sound(wav):  # a model may make up words for silence
         raise ResearchError("녹음에 소리가 없습니다. 마이크가 꺼져 있지 않은지 확인하고 다시 말해 주세요.")
+    clear = gemini.is_clear(wav)
+    wav = gemini.prepare_speech(wav)
+
+    def ask(models: list[str], **how: Any) -> tuple[dict[str, Any] | None, str]:
+        reply = gemini.generate(
+            gemini_key, models, build_prompt(), system=prompts.VOICE_RULES, json_mode=True,
+            max_output_tokens=2048, wav=wav, **how,
+        )
+        return prompts.parse_voice(reply.text, *fields), reply.model_id
+
     try:
         # Always the automatic choice: a model picked for the answers may not take sound.
         candidates, _ = model_candidates(gemini.AUTO_FREE_MODEL, gemini_key, services or Services())
-        reply = gemini.generate(
-            gemini_key, gemini.light_order(candidates), build_prompt(), system=prompts.VOICE_RULES, json_mode=True,
-            max_output_tokens=2048, waiter=Waits(reporter or Reporter()), wav=wav,
-        )
+        models = gemini.light_order(candidates)
+        try:
+            heard, used = ask(models, quick=True)
+        except (gemini.GeminiError, requests.RequestException):  # all busy: now wait for one
+            heard, used = ask(models, waiter=Waits(reporter or Reporter()))
+        others = [m for m in models if m != used]
+        if heard is None and others:
+            clear = False  # one model heard nothing, so what another hears needs a look
+            try:
+                heard, _ = ask(others, quick=True)
+            except (gemini.GeminiError, requests.RequestException):
+                pass  # the first answer stands: nothing heard
     except (gemini.GeminiError, requests.RequestException) as exc:
         raise ResearchError(f"음성을 글로 옮기지 못했습니다. 다시 말하거나 직접 입력해 주세요. ({short_error(exc)})") from exc
-    heard = prompts.parse_voice(reply.text, *fields)
     if heard is None:
-        raise ResearchError("말소리를 알아듣지 못했습니다. 다시 말하거나 직접 입력해 주세요.")
-    return heard
+        raise ResearchError("말소리를 알아듣지 못했습니다. 마이크에 조금 더 가까이 대고 다시 말하거나 직접 입력해 주세요.")
+    return {**heard, "clear": clear}
 
 
 # ---------------------------------------------------------------- what a result screen shows
