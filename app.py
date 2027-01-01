@@ -324,26 +324,28 @@ def listen(recording: Any, kind: str, gemini_key: str) -> dict[str, str] | None:
         return None
 
 
-def topic_by_voice(gemini_key: str) -> None:
-    """Fill the search form from a recording. Must run before the form: its fields cannot be set after they are drawn."""
+def topic_by_voice(gemini_key: str) -> bool:
+    """Fill the search form from a new recording; True when it did, and the research should start.
+    Must run before the form: its fields cannot be set after they are drawn."""
     if not mic_allowed():
         st.caption(":material/mic_off: 이 주소(http)에서는 브라우저가 마이크를 막습니다. https 주소로 열면 말로 입력할 수 있어요.")
-        return
+        return False
     recording = st.audio_input(
-        "말로 입력", key="voice_topic",
-        help="마이크를 눌러 말하고, 다시 눌러 끝내세요. 녹음은 글로 옮기려고 Google Gemini로 보내며 이 앱에는 저장하지 않습니다.",
+        "말로 조사하기", key="voice_topic",
+        help="마이크를 눌러 말하고, 다시 눌러 끝내면 바로 조사를 시작합니다. 녹음은 글로 옮기려고 Google Gemini로 보내며 이 앱에는 저장하지 않습니다.",
     )
-    if recording is None:
-        return
     # The recorder keeps its recording, and every click on the page runs all of this again.
-    if st.session_state.get("voice_done") != recording.file_id:
-        st.session_state["voice_done"] = recording.file_id
-        heard = listen(recording, "topic", gemini_key)
-        if heard:
-            st.session_state["topic_input"] = heard["topic"]
-            if heard["request"]:
-                st.session_state["request_input"] = heard["request"]
-            st.caption(":material/check: 아래 칸에 받아 적었어요. 맞는지 보고 **조사 시작**을 누르세요.")
+    if recording is None or st.session_state.get("voice_done") == recording.file_id:
+        return False
+    st.session_state["voice_done"] = recording.file_id
+    heard = listen(recording, "topic", gemini_key)
+    if not heard:
+        return False
+    st.session_state["topic_input"] = heard["topic"]
+    # Also when empty: a request left from the last research must not go into this one unseen.
+    st.session_state["request_input"] = heard["request"]
+    st.caption(":material/check: 아래처럼 알아듣고 조사를 시작했어요. 잘못 들었으면 다시 말하거나 고쳐서 **조사 시작**을 누르세요.")
+    return True
 
 
 # ---------------------------------------------------------------- research run
@@ -555,7 +557,7 @@ mode = st.pills(
     selection_mode="single", default=prompts.AUTO, key="mode", label_visibility="collapsed",
 ) or prompts.AUTO
 
-topic_by_voice(gemini_key)
+spoken = topic_by_voice(gemini_key)
 
 with st.form("search_form", border=True):
     topic = st.text_input(
@@ -655,7 +657,7 @@ if candidates:
             f"(한국 시간 {gemini.reset_label(gemini.quota.reset_time())} 초기화)"
         )
 
-if start:
+if start or spoken:
     st.session_state.pop("direct_reply", None)
     research_options = research.Options(
         topic=topic, mode=mode, request=request, sources=list(sources or []),
