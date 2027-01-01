@@ -25,6 +25,7 @@ import report
 
 MAX_SNIPPETS_FOR_AI = 150  # single-stage (no body reading)
 CHUNK_SIZE = 15            # stage-1 extraction batch (from v9)
+MAX_RECORDING_SECONDS = 120
 EXTRACT_WORKERS = 2        # parallel stage-1 calls; with token pacing keeps free-tier TPM/RPM safe
 DISPLAY_OPTIONS = [10, 20, 30, 50, 100]
 ANALYZE_OPTIONS = [30, 60, 100]
@@ -484,6 +485,33 @@ def followup(
         raise ResearchError(str(exc)) from exc
     run_record["chat"] += [{"role": "user", "content": question}, {"role": "assistant", "content": str(answer)}]
     return str(answer)
+
+
+def transcribe(
+    wav: bytes, kind: str, gemini_key: str, reporter: Reporter | None = None, services: Services | None = None,
+) -> dict[str, str]:
+    """What was said in a recording. kind "topic": {"topic", "request"}, "question": {"question"}.
+    The recording goes to Gemini and is not saved here."""
+    build_prompt, fields = prompts.VOICE_KINDS[kind]
+    if not gemini_key:
+        raise ResearchError("Gemini API 키가 있어야 말로 입력할 수 있습니다.")
+    if len(wav) > (MAX_RECORDING_SECONDS + 1) * gemini.WAV_BYTES_PER_SECOND:
+        raise ResearchError(f"녹음이 너무 깁니다. {MAX_RECORDING_SECONDS // 60}분 안으로 다시 말해 주세요.")
+    if not gemini.has_sound(wav):  # a model may make up words for silence
+        raise ResearchError("녹음에 소리가 없습니다. 마이크가 꺼져 있지 않은지 확인하고 다시 말해 주세요.")
+    try:
+        # Always the automatic choice: a model picked for the answers may not take sound.
+        candidates, _ = model_candidates(gemini.AUTO_FREE_MODEL, gemini_key, services or Services())
+        reply = gemini.generate(
+            gemini_key, gemini.light_order(candidates), build_prompt(), system=prompts.VOICE_RULES, json_mode=True,
+            max_output_tokens=2048, waiter=Waits(reporter or Reporter()), wav=wav,
+        )
+    except (gemini.GeminiError, requests.RequestException) as exc:
+        raise ResearchError(f"음성을 글로 옮기지 못했습니다. 다시 말하거나 직접 입력해 주세요. ({short_error(exc)})") from exc
+    heard = prompts.parse_voice(reply.text, *fields)
+    if heard is None:
+        raise ResearchError("말소리를 알아듣지 못했습니다. 다시 말하거나 직접 입력해 주세요.")
+    return heard
 
 
 # ---------------------------------------------------------------- what a result screen shows

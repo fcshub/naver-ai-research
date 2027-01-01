@@ -59,6 +59,7 @@ import androidx.compose.ui.unit.sp
 import io.github.fcshub.naverresearch.MainViewModel
 import io.github.fcshub.naverresearch.Progress
 import io.github.fcshub.naverresearch.Screen
+import io.github.fcshub.naverresearch.VoiceTarget
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -154,6 +155,8 @@ fun HomeScreen(vm: MainViewModel) {
         modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
         label = { Text("조사 주제") },
         placeholder = { Text("예: 삼척 해변 맛집") },
+        trailingIcon = { VoiceButton(vm, VoiceTarget.TOPIC, enabled = !running && vm.ready) },
+        supportingText = vm.voice?.let { { Text(if (it.listening) "듣고 있습니다. 다 말하면 마이크를 다시 누르세요." else "글로 옮기고 있습니다...") } },
         singleLine = true,
         enabled = !running,
         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),

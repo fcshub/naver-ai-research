@@ -207,6 +207,18 @@ def followup(run_id: str, question: str, keys_json: str, listener: Any) -> str:
     return _dump({"type": "ok", "view": build_view(run)})
 
 
+def transcribe(wav: Any, kind: str, keys_json: str) -> str:
+    """What was said in a recording (a Kotlin ByteArray holding a WAV file)."""
+    keys = json.loads(keys_json)
+    try:
+        heard = research.transcribe(bytes(wav), kind, _keys(keys).gemini_key, services=_services(keys))
+    except research.ResearchError as exc:
+        return _error(str(exc))
+    except Exception as exc:  # noqa: BLE001
+        return _error(f"예상하지 못한 오류: {type(exc).__name__}: {exc}")
+    return _dump({"type": "ok", **heard})
+
+
 def get_view(run_id: str) -> str:
     run = _get_run(run_id)
     if run is None:

@@ -22,6 +22,10 @@
 3. 키는 이 폰 안에만 저장됩니다. Android Keystore의 키로 암호화하며, 백업 대상에서도 빠집니다.
 4. 사용량은 웹 앱과 똑같이 본인 키의 한도에서 빠집니다.
 
+## 말로 입력
+
+조사 주제 칸이나 추가 질문 칸의 마이크를 누르고 말한 뒤 다시 누릅니다. 주제는 칸에 받아 적으니 확인하고 **조사 시작**을 누르세요. 질문은 바로 답합니다. 처음 한 번 마이크 권한을 묻습니다. 녹음은 글로 옮기려고 Gemini로 보내고 폰에 저장하지 않습니다. 화면을 벗어나면 녹음을 버립니다.
+
 ## 빌드 (이 PC, Linux)
 
 필요한 도구는 `~/devtools`에 설치되어 있습니다(JDK 17, Android SDK). Chaquopy용 Python 3.13은 `uv python install 3.13`으로 설치되어 있습니다.
@@ -66,6 +70,7 @@ APK는 `android/keystore/naver-research.keystore`로 서명합니다. 처음 APK
 | `.../ResearchApp.kt` | 앱 시작 시 Python 시작(메인 스레드) |
 | `.../data/PythonBridge.kt` | Python 함수 호출, 진행 상황 리스너 |
 | `.../data/SecureSettings.kt` | API 키 암호화 저장 |
+| `.../data/VoiceRecorder.kt`, `.../ui/VoiceButton.kt` | 말로 입력: 녹음과 마이크 버튼 |
 | `.../MainViewModel.kt` | 화면 상태, 조사 실행·취소, 추가 질문 |
 | `.../ui/*Screen.kt` | 입력·진행, 결과, 기록, 설정 화면 |
 | `.../ui/Markdown.kt` | AI 답변(Markdown, `[3]` 출처 링크, 표) 표시 |

@@ -17,6 +17,7 @@ import io.github.fcshub.naverresearch.data.ResearchListener
 import io.github.fcshub.naverresearch.data.RunView
 import io.github.fcshub.naverresearch.data.SecureSettings
 import io.github.fcshub.naverresearch.data.Settings
+import io.github.fcshub.naverresearch.data.VoiceRecorder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -75,6 +76,12 @@ data class DirectReply(val question: String, val reply: String)
 
 data class ChatProgress(val question: String, val answer: String = "", val retrying: String = "")
 
+/** What is being said: the topic of a research or a question about its result. */
+enum class VoiceTarget { TOPIC, QUESTION }
+
+/** [listening]: the microphone is on; otherwise the recording is being written down. */
+data class Voice(val target: VoiceTarget, val listening: Boolean = true)
+
 class MainViewModel(app: Application) : AndroidViewModel(app) {
   private val main = Handler(Looper.getMainLooper())
   private val store = SecureSettings(app)
@@ -97,6 +104,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
   var viewError by mutableStateOf<String?>(null); private set
   var chat by mutableStateOf<ChatProgress?>(null); private set
   var chatError by mutableStateOf<String?>(null)
+
+  var voice by mutableStateOf<Voice?>(null); private set
+  private var recorder: VoiceRecorder? = null
 
   var history by mutableStateOf<List<HistoryRecord>>(emptyList()); private set
   var models by mutableStateOf<List<ModelChoice>>(emptyList()); private set
@@ -319,6 +329,55 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
       }
     }
   }
+
+  // ------------------------------------------------------------ voice
+  fun voiceProblem(target: VoiceTarget, problem: String?) {
+    if (target == VoiceTarget.TOPIC) message = problem else chatError = problem
+  }
+
+  fun startVoice(target: VoiceTarget) {
+    if (voice != null || !ready) return
+    if (settings.geminiKey.isBlank()) return voiceProblem(target, "설정에서 Gemini 키를 먼저 입력하세요.")
+    voiceProblem(target, null)
+    recorder = VoiceRecorder.start(onFull = { main.post(::finishVoice) })
+      ?: return voiceProblem(target, "마이크를 켜지 못했습니다. 다른 앱이 쓰고 있지 않은지 확인하세요.")
+    voice = Voice(target)
+  }
+
+  /** Writes down what was said. A topic goes into the form for the user to check; a question is asked at once. */
+  fun finishVoice() {
+    val said = recorder ?: return
+    recorder = null
+    val asked = (voice ?: return).copy(listening = false)
+    voice = asked
+    val runId = view?.id
+    val keys = settings.toKeysJson()
+    viewModelScope.launch(Dispatchers.IO) {
+      val result = runCatching { JSONObject(PythonBridge.call("transcribe", said.finish(), asked.target.name.lowercase(), keys)) }
+      withContext(Dispatchers.Main) {
+        if (voice !== asked) return@withContext // left meanwhile
+        voice = null
+        result.onSuccess { o ->
+          when {
+            o.getString("type") != "ok" -> voiceProblem(asked.target, o.optString("message"))
+            asked.target == VoiceTarget.QUESTION -> if (view?.id == runId) ask(o.getString("question"))
+            else -> {
+              form.topic = o.getString("topic")
+              o.getString("request").takeIf { it.isNotBlank() }?.let { form.request = it }
+            }
+          }
+        }.onFailure { voiceProblem(asked.target, it.message ?: it.toString()) }
+      }
+    }
+  }
+
+  fun cancelVoice() {
+    recorder?.cancel()
+    recorder = null
+    voice = null
+  }
+
+  override fun onCleared() = cancelVoice()
 
   /** Writes the export file and returns its path ("" when it failed). */
   suspend fun export(id: String, kind: String): String = withContext(Dispatchers.IO) {

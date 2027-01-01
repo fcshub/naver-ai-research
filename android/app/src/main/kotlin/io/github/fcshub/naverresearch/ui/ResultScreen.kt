@@ -68,6 +68,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import io.github.fcshub.naverresearch.ChatProgress
 import io.github.fcshub.naverresearch.MainViewModel
+import io.github.fcshub.naverresearch.VoiceTarget
 import io.github.fcshub.naverresearch.data.ChatMessage
 import io.github.fcshub.naverresearch.data.RunView
 import io.github.fcshub.naverresearch.data.SourceItem
@@ -116,7 +117,7 @@ fun ResultScreen(vm: MainViewModel, runId: String) {
       )
     },
     bottomBar = {
-      if (view != null) ChatInput(enabled = vm.chat == null, onSend = vm::ask, onCancel = vm::cancel, busy = vm.chat != null)
+      if (view != null) ChatInput(vm, enabled = vm.chat == null, onSend = vm::ask, onCancel = vm::cancel, busy = vm.chat != null)
     },
   ) { padding ->
     Box(Modifier.fillMaxSize().padding(padding)) {
@@ -318,7 +319,7 @@ private fun PendingChat(chat: ChatProgress) {
 }
 
 @Composable
-private fun ChatInput(enabled: Boolean, busy: Boolean, onSend: (String) -> Unit, onCancel: () -> Unit) {
+private fun ChatInput(vm: MainViewModel, enabled: Boolean, busy: Boolean, onSend: (String) -> Unit, onCancel: () -> Unit) {
   var text by rememberSaveable { mutableStateOf("") }
   val focus = LocalFocusManager.current
   val send = {
@@ -339,7 +340,13 @@ private fun ChatInput(enabled: Boolean, busy: Boolean, onSend: (String) -> Unit,
           value = text,
           onValueChange = { text = it },
           modifier = Modifier.weight(1f),
-          placeholder = { Text("예: 주차 편한 곳만 골라줘", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+          placeholder = {
+            Text(
+              vm.voice.let { if (it == null) "예: 주차 편한 곳만 골라줘" else if (it.listening) "듣고 있습니다. 다시 누르면 질문합니다" else "글로 옮기고 있습니다..." },
+              maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
+          },
+          trailingIcon = { if (!busy) VoiceButton(vm, VoiceTarget.QUESTION, enabled) },
           maxLines = 4,
           enabled = enabled,
           keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),

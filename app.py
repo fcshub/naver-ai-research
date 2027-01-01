@@ -16,6 +16,7 @@ import os
 import socket
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
 import requests
 import streamlit as st
@@ -306,6 +307,45 @@ def sidebar() -> tuple[str, str, str]:
     return naver_id.strip(), naver_secret.strip(), gemini_key.strip()
 
 
+# ---------------------------------------------------------------- voice input
+def mic_allowed() -> bool:
+    """Browsers give a page the microphone only over https or on the PC itself, not at http://192.168..."""
+    url = urlsplit(st.context.url or "")
+    return url.scheme != "http" or url.hostname in ("localhost", "127.0.0.1", "::1")
+
+
+def listen(recording: Any, kind: str, gemini_key: str) -> dict[str, str] | None:
+    """What was said in `recording`, or None after telling the user why not."""
+    try:
+        with st.spinner("말씀하신 내용을 글로 옮기고 있어요..."):
+            return research.transcribe(recording.getvalue(), kind, gemini_key, services=services())
+    except research.ResearchError as exc:
+        st.warning(str(exc))
+        return None
+
+
+def topic_by_voice(gemini_key: str) -> None:
+    """Fill the search form from a recording. Must run before the form: its fields cannot be set after they are drawn."""
+    if not mic_allowed():
+        st.caption(":material/mic_off: 이 주소(http)에서는 브라우저가 마이크를 막습니다. https 주소로 열면 말로 입력할 수 있어요.")
+        return
+    recording = st.audio_input(
+        "말로 입력", key="voice_topic",
+        help="마이크를 눌러 말하고, 다시 눌러 끝내세요. 녹음은 글로 옮기려고 Google Gemini로 보내며 이 앱에는 저장하지 않습니다.",
+    )
+    if recording is None:
+        return
+    # The recorder keeps its recording, and every click on the page runs all of this again.
+    if st.session_state.get("voice_done") != recording.file_id:
+        st.session_state["voice_done"] = recording.file_id
+        heard = listen(recording, "topic", gemini_key)
+        if heard:
+            st.session_state["topic_input"] = heard["topic"]
+            if heard["request"]:
+                st.session_state["request_input"] = heard["request"]
+            st.caption(":material/check: 아래 칸에 받아 적었어요. 맞는지 보고 **조사 시작**을 누르세요.")
+
+
 # ---------------------------------------------------------------- research run
 class StreamlitReporter(research.Reporter):
     """Shows pipeline progress in an st.status box and streams the answer into a placeholder."""
@@ -470,7 +510,15 @@ def render_chat(run: dict[str, Any], model: str, gemini_key: str) -> None:
         with st.chat_message(message["role"]):
             st.markdown(report.for_display(report.link_citations(message["content"], results)[0]))
 
-    question = st.chat_input("예: 주차 편한 곳만 골라줘 / 가장 많이 나온 단점은?")
+    said = st.chat_input("예: 주차 편한 곳만 골라줘 / 가장 많이 나온 단점은?", accept_audio=mic_allowed())
+    if not said:
+        return
+    question = said if isinstance(said, str) else said.text.strip()
+    if not isinstance(said, str) and said.audio:
+        heard = listen(said.audio, "question", gemini_key)
+        if not heard:
+            return
+        question = f"{question} {heard['question']}".strip()
     if not question:
         return
     with st.chat_message("user"):
@@ -506,6 +554,8 @@ mode = st.pills(
     format_func=lambda key: f"{MODE_ICONS[key]} {prompts.MODES[key]['label']}",
     selection_mode="single", default=prompts.AUTO, key="mode", label_visibility="collapsed",
 ) or prompts.AUTO
+
+topic_by_voice(gemini_key)
 
 with st.form("search_form", border=True):
     topic = st.text_input(

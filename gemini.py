@@ -1,12 +1,16 @@
 """Google Gemini REST client: live model discovery, free-model fallback, streaming."""
 from __future__ import annotations
 
+import array
+import base64
+import io
 import json
 import math
 import random
 import re
 import threading
 import time
+import wave
 from collections import deque
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -21,6 +25,9 @@ AUTO_FREE_MODEL = "auto-free"
 RETRIABLE_CODES = {408, 429, 500, 502, 503, 504}
 MAX_RETRIES_PER_MODEL = 3
 MAX_OUTPUT_TOKENS_CAP = 16384
+WAV_BYTES_PER_SECOND = 16_000 * 2  # recordings are 16 kHz, 16 bit, mono
+AUDIO_TOKENS_PER_SECOND = 32
+SILENCE_LEVEL = 40  # mean loudness out of 32768; quiet speech is in the hundreds
 
 # Free-tier limits are per model per project: requests per minute, input tokens per minute and
 # requests per day. TPM is 250K for the free text models, so stay a little under it and wait
@@ -304,9 +311,14 @@ def _api_error_message(response: requests.Response) -> str:
         return response.text[:800]
 
 
-def _payload(prompt: str, system: str | None, json_mode: bool, max_tokens: int) -> dict[str, Any]:
+def _payload(
+    prompt: str, system: str | None, json_mode: bool, max_tokens: int, wav: bytes | None = None,
+) -> dict[str, Any]:
+    parts: list[dict[str, Any]] = [{"text": prompt}]
+    if wav:
+        parts.append({"inlineData": {"mimeType": "audio/wav", "data": base64.b64encode(wav).decode("ascii")}})
     payload: dict[str, Any] = {
-        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "contents": [{"role": "user", "parts": parts}],
         "generationConfig": {"maxOutputTokens": max_tokens},
     }
     if system:
@@ -314,6 +326,34 @@ def _payload(prompt: str, system: str | None, json_mode: bool, max_tokens: int) 
     if json_mode:
         payload["generationConfig"]["responseMimeType"] = "application/json"
     return payload
+
+
+def _payload_tokens(payload: dict[str, Any]) -> int:
+    """Estimated input tokens. A recording counts by its length and not by its characters."""
+    seconds = 0.0
+    texts: list[Any] = [{k: v for k, v in payload.items() if k != "contents"}]
+    for content in payload.get("contents", []):
+        for part in content.get("parts", []):
+            if "inlineData" in part:
+                seconds += len(part["inlineData"]["data"]) * 3 / 4 / WAV_BYTES_PER_SECOND
+            else:
+                texts.append(part)
+    return estimate_tokens(json.dumps(texts, ensure_ascii=False)) + round(seconds * AUDIO_TOKENS_PER_SECOND)
+
+
+def has_sound(wav: bytes) -> bool:
+    """False for a silent recording (muted or wrong microphone): a model may make up words for it."""
+    try:
+        with wave.open(io.BytesIO(wav)) as recording:
+            if recording.getsampwidth() != 2:
+                return True
+            samples = array.array("h", recording.readframes(recording.getnframes()))
+    except (wave.Error, EOFError):
+        return True  # not ours to judge; the service will say
+    step = 1600  # a tenth of a second at 16 kHz
+    return any(
+        sum(map(abs, samples[i:i + step])) > SILENCE_LEVEL * step for i in range(0, len(samples) - step + 1, step)
+    )
 
 
 def _backoff(attempt: int) -> None:
@@ -330,7 +370,7 @@ def _open(
     Input tokens are paced per model so a burst of calls stays under the per-minute budget."""
     waiter = waiter or _sleep_waiter
     headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
-    tokens = estimate_tokens(json.dumps(payload, ensure_ascii=False))
+    tokens = _payload_tokens(payload)
     failures: list[str] = []
     for candidate in candidates:
         if quota.is_exhausted(candidate):
@@ -417,9 +457,11 @@ def generate(
     json_mode: bool = False,
     max_output_tokens: int = 8192,
     waiter: Waiter | None = None,
+    wav: bytes | None = None,
 ) -> GenerationResult:
+    """One whole answer. `wav` is a recording that the prompt refers to."""
     response, model_id = _open(
-        api_key, candidates, _payload(prompt, system, json_mode, max_output_tokens), stream=False, waiter=waiter
+        api_key, candidates, _payload(prompt, system, json_mode, max_output_tokens, wav), stream=False, waiter=waiter
     )
     text, finish, version = parse_chunk(response.json())
     if not text.strip():
